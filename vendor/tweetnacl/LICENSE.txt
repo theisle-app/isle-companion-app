@@ -1,0 +1,8 @@
+TweetNaCl version 20140427, by Daniel J. Bernstein, Bernard van Gastel, Wesley Janssen, Tanja Lange,
+Peter Schwabe and Sjaak Smetsers.
+
+Public domain. The authors' page https://tweetnacl.cr.yp.to/ says: "TweetNaCl is a self-contained
+public-domain C library".
+
+Files: tweetnacl.c and tweetnacl.h from https://tweetnacl.cr.yp.to/20140427/ (unchanged).
+Isle Companion uses only crypto_sign_open (Ed25519 signature check) through src/core/update_check.cpp.

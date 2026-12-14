@@ -1,0 +1,23 @@
+webview 0.12.0 (MIT) from https://github.com/webview/webview tag 0.12.0, core/include/webview/webview.h
+WebView2 SDK headers from NuGet Microsoft.Web.WebView2 1.0.4370.26 (build/native/include), Microsoft licence in webview2/LICENSE.txt
+Fetched 2026-12-11.
+
+Local patch (2026-12-11): webview/webview.h embed() reads the profile folder from the ISLE_WEBVIEW_DATA
+environment variable when set (Isle Companion keeps it in %LOCALAPPDATA%\IsleCompanion\web).
+
+Local patches (2026-12-12, from a security audit of the app; each marked "Isle Companion patch" in
+webview/webview.h):
+- native_library::load_library: a bare DLL name loads from System32 only (LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  a full path (the WebView2 runtime's EmbeddedBrowserWebView.dll) loads with LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+  LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, and its folder is added with AddDllDirectory.
+- loader::m_lib: WebView2Loader.dll is never loaded (was LoadLibraryW by bare name); the built-in loader is used.
+- get_file_version_string: version.dll functions come from System32 through GetProcAddress (version.dll is not linked).
+- WebMessageReceived: with WEBVIEW_ISLE_SOURCE_CHECK defined, a message is dropped unless
+  isle_bridge_source_allowed(args->get_Source()) (defined by the app) says yes.
+- PermissionRequested: clipboard read is DENY (was ALLOW for every page).
+- Init and bind scripts: return at once when window !== window.top (the bridge exists in the top document only).
+
+TweetNaCl 20140427 (public domain) from https://tweetnacl.cr.yp.to/20140427/ (tweetnacl.c, tweetnacl.h), unchanged,
+fetched 2026-12-12. SHA-256: tweetnacl.c 02e65bc3013ff2168983365e55906bc783c4c7e0a60d8100f17bb303a17175c4,
+tweetnacl.h 43f29ad721d9927b747b0100ab4160c119e7bb180c7c98a66e4bf79d31244287. Used only for the Ed25519 check of
+the update file (src/core/update_check.cpp); checked against the RFC 8032 test vectors in tests/test_main.cpp.

@@ -1,0 +1,6 @@
+#pragma once
+#define IDI_APP 101
+#define ISLE_VERSION_MAJOR 0
+#define ISLE_VERSION_MINOR 3
+#define ISLE_VERSION_PATCH 21
+#define ISLE_VERSION_STR "0.3.21"
