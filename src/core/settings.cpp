@@ -73,24 +73,27 @@ KeyBinding key_normal(KeyAction a, KeyBinding b) {
   return b;
 }
 
-std::string key_check(KeyAction a, int vk, int mods) {
+std::string key_check(KeyAction a, int vk, int mods, std::string* code) {
+  // The text is for pages that do not know the code yet; the page has its own words for the code.
+  auto no = [code](const char* c, const char* text) { if (code) *code = c; return std::string(text); };
+  if (code) code->clear();
   if (vk == 0) return {};
-  if (vk < 0 || vk > 254) return "That key is out of range.";
-  if (mods & ~(kModAlt | kModCtrl | kModShift)) return "Only Ctrl, Shift and Alt can be held with a key.";
-  if (vk <= 3 || vk == 7) return "Left and right mouse buttons cannot be used.";   // 3 = Ctrl+Break, 7 = unassigned
-  if (vk == 4 && !polled_action(a)) return "Use mouse button 4 or 5, or a key.";   // the old mini-map and voice pickers allow it
-  if (vk == 0x1B) return "Esc is kept for going back.";
+  if (vk < 0 || vk > 254) return no("key-out-of-range", "That key is out of range.");
+  if (mods & ~(kModAlt | kModCtrl | kModShift)) return no("key-bad-modifier", "Only Ctrl, Shift and Alt can be held with a key.");
+  if (vk <= 3 || vk == 7) return no("key-mouse-main", "Left and right mouse buttons cannot be used.");   // 3 = Ctrl+Break, 7 = unassigned
+  if (vk == 4 && !polled_action(a)) return no("key-mouse-middle", "Use mouse button 4 or 5, or a key.");   // the old mini-map and voice pickers allow it
+  if (vk == 0x1B) return no("key-esc", "Esc is kept for going back.");
   // A mouse button gives our window no right to take the focus, so the view could open without the keyboard and
   // close again at the next check: keys only for the actions that open it (Controls review, 2026-12-12).
   if (key_is_mouse(vk) && (a == KeyAction::GameView || a == KeyAction::Map || a == KeyAction::Journal))
-    return "Opening the app over the game needs a key, not a mouse button.";
-  if (vk == 0x5B || vk == 0x5C || vk == 0x5D) return "The Windows and menu keys cannot be used.";
+    return no("key-needs-key", "Opening the app over the game needs a key, not a mouse button.");
+  if (vk == 0x5B || vk == 0x5C || vk == 0x5D) return no("key-windows", "The Windows and menu keys cannot be used.");
   bool modifier = (vk >= 0x10 && vk <= 0x12) || (vk >= 0xA0 && vk <= 0xA5);
-  if (modifier && a != KeyAction::PushToTalk) return "Ctrl, Shift and Alt can only be held with another key.";
+  if (modifier && a != KeyAction::PushToTalk) return no("key-modifier-alone", "Ctrl, Shift and Alt can only be held with another key.");
   // Registered with Windows: F12 is kept for debuggers (RegisterHotKey refuses it), Alt+F4 closes the game.
   if (!polled_action(a) && !key_is_mouse(vk)) {
-    if (vk == 0x7B) return "F12 is kept by Windows. Choose another key.";
-    if (vk == 0x73 && (mods & kModAlt)) return "Alt+F4 closes the game.";
+    if (vk == 0x7B) return no("key-f12", "F12 is kept by Windows. Choose another key.");
+    if (vk == 0x73 && (mods & kModAlt)) return no("key-alt-f4", "Alt+F4 closes the game.");
   }
   return {};
 }
@@ -110,13 +113,14 @@ int key_conflict(const Settings& s, KeyAction a, KeyBinding b) {
 SetKeyResult set_key(Settings& s, const std::string& action, int vk, int mods) {
   SetKeyResult r;
   KeyAction a;
-  if (!key_action_from_name(action, a)) { r.error = "Unknown action."; return r; }
-  r.error = key_check(a, vk, mods);
+  if (!key_action_from_name(action, a)) { r.error = "Unknown action."; r.code = "key-unknown-action"; return r; }
+  r.error = key_check(a, vk, mods, &r.code);
   if (!r.error.empty()) return r;
   KeyBinding b = key_normal(a, {vk, mods});
   r.conflict = key_conflict(s, a, b);
   if (r.conflict >= 0) {
     r.error = std::string("Already used by ") + kActionLabels[r.conflict] + ".";
+    r.code = "key-in-use";
     return r;
   }
   set_key_binding(s, a, b);
@@ -150,9 +154,6 @@ Settings SettingsStore::load() {
   s.overlay_corner = v.get_int("OverlayCorner", 0, 0, 3);
   s.overlay_size = v.get_int("OverlaySize", 200, 160, 480);
   s.overlay_opacity = v.get_int("OverlayOpacity", 85, 30, 100);
-  // Owner 2026-12-11: the old default (70) was too see-through; a copy still on it moves to the new default (85).
-  s.overlay_opacity_chosen = v.get_bool("OverlayOpacityChosen", false);
-  if (s.overlay_opacity == 70 && !s.overlay_opacity_chosen) s.overlay_opacity = 85;
   s.overlay_key = v.get_int("OverlayKey", 0, 0, 255);
   s.overlay_hide_in_menus = v.get_bool("OverlayHideInMenus", true);
   s.game_key = v.get_int("GameViewKey", 0x78, 0, 255);
@@ -180,13 +181,6 @@ Settings SettingsStore::load() {
       for (const auto& e : added->arr)
         if (e.type == JsonValue::Type::Object && !e.get_string("Key").empty())
           s.ini.added.push_back({e.get_string("Section"), e.get_string("Key"), e.get_string("Value")});
-    } else if (auto keys = ini->get("AddedKeys"); keys && keys->type == JsonValue::Type::Array) {
-      // Older format (and the retired WPF app): [Core.Log] key names only, always with the app's values.
-      for (const auto& k : keys->arr)
-        if (k.type == JsonValue::Type::String)
-          for (const auto& kv : app_keys())
-            if (kv.first == k.str) s.ini.added.push_back({kIniSection, kv.first, kv.second});
-      if (ini->get_bool("CreatedSection", false)) s.ini.created_sections.push_back(kIniSection);
     }
     if (auto secs = ini->get("CreatedSections"); secs && secs->type == JsonValue::Type::Array)
       for (const auto& c : secs->arr)
@@ -226,7 +220,6 @@ bool SettingsStore::save(const Settings& s) {
       .kv("OverlayCorner", s.overlay_corner)
       .kv("OverlaySize", s.overlay_size)
       .kv("OverlayOpacity", s.overlay_opacity)
-      .kv("OverlayOpacityChosen", s.overlay_opacity_chosen)
       .kv("OverlayKey", s.overlay_key)
       .kv("OverlayHideInMenus", s.overlay_hide_in_menus)
       .kv("GameViewKey", s.game_key)

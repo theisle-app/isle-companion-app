@@ -49,6 +49,11 @@ double now_unix();
 // Local "yyyy-MM-dd HH:mm:ss" for display.
 std::string local_time_text();
 
+// Whether a running program (its full path) is a copy of this app (`me`, its own full path): the same file, or the copy
+// an update moved aside ("<me>.old", "<me>.old-1", ...). Letter case is ignored (A-Z only, so a path that differs in
+// any other letter's case counts as another program). Only such a copy may ever be ended by this app.
+bool is_app_copy(const std::string& running, const std::string& me);
+
 // True if a process with this exact executable name (e.g. "TheIsleClient-Win64-Shipping.exe") is running.
 // Lists process names only; never opens a process.
 bool process_running(const std::string& exe_name);

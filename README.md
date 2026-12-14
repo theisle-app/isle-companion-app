@@ -18,11 +18,12 @@ The website and our server are not in this repository. See "What you can and can
 ## What it reads
 
 - **The game's log file**, `%LOCALAPPDATA%\TheIsle\Saved\Logs\TheIsle.log`, read while the game writes it. Only these
-  lines are used: your position, speed and heading (`ClientMove Time`), your dinosaur (`ClientRestart_Implementation`),
-  the map (`Welcomed by server`), the game server's address and ID (`LogNet: Browse:`, `queue join response`), the game
-  state from Steam's rich presence line (main menu, loading, choosing a dinosaur, playing), the game version
-  (`LogNetVersion:`, `LogInit: Engine Version:`), whether position logging is on, and whether the mouse pointer is
-  free (a menu or the chat is open). Every other line is skipped. The Steam ID in the `Browse` line is not kept.
+  lines are used: the log's first line (`Log file open, ...`, when the game started), your position, speed and heading
+  (`ClientMove Time`), your dinosaur (`ClientRestart_Implementation`), the map (`Welcomed by server`), the game server's
+  address and ID (`LogNet: Browse:`, `queue join response`), the game state from Steam's rich presence line (main menu,
+  loading, choosing a dinosaur, playing), the game version (`LogNetVersion:`, `LogInit: Engine Version:`), whether
+  position logging is on (`verbosity has been raised`), and whether the mouse pointer is free (a menu or the chat is
+  open). Every other line is skipped. The Steam ID in the `Browse` line is not kept.
 - **The game's settings file**, `%LOCALAPPDATA%\TheIsle\Saved\Config\WindowsClient\Engine.ini` (or `...\Config\Windows\`
   if that folder is the one that exists), to see whether the position logging lines are there.
 - **The game's window mode**, `GameUserSettings.ini` in the same folder, read only, every 2 seconds while the game runs,
@@ -69,11 +70,11 @@ The website and our server are not in this repository. See "What you can and can
   the app did, at most 256 KB plus one older copy), and `web\`, the window's browser data (your sign-in, or without
   signing in the random key for this PC, the page's own saved settings, and a cache of at most 4 MB).
 - **Updates**: the new version is saved next to `IsleCompanion.exe` and takes its place; the old copy
-  (`IsleCompanion.exe.old`) is deleted at the next start. Earlier versions kept the window's browser data in
-  `%APPDATA%\IsleCompanion*.exe` folders; those are removed.
+  (`IsleCompanion.exe.old`) is deleted at the next start.
 
 To remove Isle Companion: close the game, switch off Settings > Game log > Position logging, exit Isle Companion, then
-delete `IsleCompanion.exe` and the folder `%LOCALAPPDATA%\IsleCompanion`.
+delete `IsleCompanion.exe` and the folder `%LOCALAPPDATA%\IsleCompanion`. The first versions kept the window's browser
+data in `%APPDATA%\IsleCompanion*.exe` folders (versions up to 0.3.21 removed them at start); delete any that are left.
 
 ## What it never does
 
@@ -85,8 +86,10 @@ delete `IsleCompanion.exe` and the folder `%LOCALAPPDATA%\IsleCompanion`.
   game are ordinary windows on top of it, so they work in borderless or windowed mode, not in exclusive fullscreen.
 
 You can check every one of these in the code: the game's process is found by name from Windows' process list
-(`process_running`, `find_game_pid`), and `OpenProcess` is used only on earlier copies of Isle Companion itself, when a
-newer copy takes over (`src/win/main.cpp`).
+(`process_running`, `find_game_pid`), and `OpenProcess` is used only on the program behind a window of Isle Companion's
+own kind (another copy of the app), when a newer copy takes over (`src/win/main.cpp`). Such a program is ended only if
+its file is this app's own exe or the copy an update moved aside (`is_app_copy`, `src/core/platform.cpp`); from 0.3.22
+that check also comes before ending a copy that does not answer, since any program can make a window of that kind.
 
 ## What it sends, and where
 
@@ -106,7 +109,30 @@ The app itself connects only to `theisle.app`, over HTTPS:
 
 Everything else goes through the website in the window. The app hands the page what it reads from the log (your
 position, speed and heading, your dinosaur, the map, the game state, the game version, the game server's address and
-ID) and its own state (version and settings). The page then sends to our server what the privacy page lists: in short,
+ID) and its own state (version, settings, and the size of the window over the game). Messages about updates, Engine.ini
+and key choices carry a short code (such as `update-current` or `ini-read-only`) along with the app's own sentence, so
+the page can say it in its own words; Windows' own error text from saving Engine.ini stays in `helper.log`.
+
+From 0.3.22 the app also hands the page the few log lines above that say where the game session is, as the game wrote
+them: from the log category on, with the line's time, at most 300 bytes each (`forward_line` in
+`src/core/log_parser.cpp`). These are the log's first line, the dinosaur, the map, the server (`queue join response`,
+and `LogNet: Browse:` cut off before its `?`, where the Steam ID follows), the rich presence line, the game and engine
+version, and the line that says position logging is on. Any Steam ID (17 digits starting with 7656119) left in such a
+line is cut out. Positions, the mouse pointer lines and every other line are not passed on; chat cannot pass, because
+each line is matched only at its very start (right after the game's time), where a chat message never stands. The app
+keeps the current game session's lines (at most 400,
+`LineLog` in `src/core/session.cpp`), so a page that loads later gets them too. The page reads them by the same rules as
+the app; in this release it only compares its reading with the app's, and shows the app's.
+
+The page can also ask the app for a Windows notification from its tray icon (`notify` in `src/win/main.cpp`; the
+moderators' help desk page uses it for a new message or report). The text is the page's, without line breaks and cut to
+60 characters for the title and 140 for the rest; it shows without a sound, at most once every 10 seconds for each kind,
+and only while the Isle Companion window is not in front (hidden in the tray, minimized, or behind another window such
+as the game). While the window is minimized its taskbar button also flashes. A click on the notification opens the
+window and tells the page which one was clicked. Only theisle.app pages can ask; the app cannot tell whether you are a
+moderator (our server sends that page to moderators only).
+
+The page then sends to our server what the privacy page lists: in short,
 your position while you play (with your Steam account if you sign in, otherwise under a random key for this PC, never
 with a name), kept 90 days for your journal, groups and voice and so we can deal with abuse; anonymously, which game
 version the app sees and whether your position comes through. Voice goes from the page to our voice server, only to
@@ -133,8 +159,8 @@ bash build.sh        # both
 
 `x86_64-w64-mingw32-g++` must be the `win32` thread model variant (Debian's default; check with
 `update-alternatives --display x86_64-w64-mingw32-g++`). `build.sh exe` also stops if the exe would import a DLL that
-Windows does not always load from System32. Two tests read real game logs, which are not published; they skip unless
-`ISLE_CAPTURES` names a folder with `capture-<date>-<time>/TheIsle.log` files.
+Windows does not always load from System32. Some tests read real game logs, which are not published; they skip unless
+`ISLE_CAPTURES` names the folder that holds them (`capture-<date>-<time>/TheIsle.log` and `death-log/`).
 
 Building on Windows directly is not set up and has not been tried.
 
@@ -170,9 +196,9 @@ because the download carries a code signature and the time it was built. Both ca
 
 3. Compare `sha256sum official-unsigned.exe out/IsleCompanion.exe`.
 
-With the same compiler packages, the two files are byte for byte the same. Checked for version 0.3.21: the official
-download (SHA-256 `1cdba911…69c8`) without its signature, and a build of this source with its build time, are both
-SHA-256 `0f39809a7cb908d45321d715c2660aff4a16f3a5fff6da34c7a11f83be731201`. Two builds of the same source with the
+With the same compiler packages, the two files are byte for byte the same. Checked for version 0.3.22: the official
+download (SHA-256 `fcf71fb3…0c2b`) without its signature, and a build of this source with its build time, are both
+SHA-256 `178d6425e6a8106630b1f78d6217f076588ca34e6254dee79c9349eed391554a`. Two builds of the same source with the
 same `SOURCE_DATE_EPOCH` were also identical. A different compiler version, thread model or set of build flags gives
 different bytes, even from the same source.
 

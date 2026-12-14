@@ -171,4 +171,41 @@ std::string Session::trail_json() const {
   return w.str();
 }
 
+static void line_fields(JsonWriter& w, const ForwardedLine& l) {
+  w.kv("n", static_cast<int64_t>(l.n)).kv("kind", l.kind ? l.kind : "").kv("text", l.text).key("at");
+  if (l.at > 0) w.value(l.at, 3); else w.null();
+}
+
+ForwardedLine LineLog::add(ForwardedLine l) {
+  if (!l.kind) return l;
+  l.n = ++next_;
+  if (lines_.size() >= kMaxLines) {
+    auto once = [](const ForwardedLine& x) {
+      std::string k = x.kind ? x.kind : "";
+      return k == "open" || k == "engine" || k == "version" || k == "logging";
+    };
+    auto it = lines_.begin();
+    while (it != lines_.end() && once(*it)) ++it;
+    if (it != lines_.end()) lines_.erase(it); else lines_.pop_front();
+  }
+  lines_.push_back(l);
+  return l;
+}
+
+std::string LineLog::json() const {
+  JsonWriter w;
+  w.begin_array();
+  for (const auto& l : lines_) { w.begin_object(); line_fields(w, l); w.end_object(); }
+  w.end_array();
+  return w.str();
+}
+
+std::string LineLog::message(const ForwardedLine& l) {
+  JsonWriter w;
+  w.begin_object().kv("t", "line");
+  line_fields(w, l);
+  w.end_object();
+  return w.str();
+}
+
 }  // namespace isle

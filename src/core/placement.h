@@ -39,6 +39,10 @@ struct OverlayInputs {
   bool quitting = false;
   bool preview = false;        // Settings preview: shows wherever the player is
   bool enabled = false, game_running = false, on_server = false, in_menu = false, view_open = false, toggled_off = false;
+  // The game's log says the player is in play (Session::in_play: "Surviving"), not loading, in the main menu or choosing
+  // a dinosaur, which is also the screen after a death. Hidden otherwise, whatever the pointer or "Hide in menus" says:
+  // on the selection screen the game may hold the mouse as in play.
+  bool in_play = true;
   bool game_minimized = false; // the game's window is minimized: there is nothing to show it over
   bool exclusive = false;      // the game is in exclusive fullscreen: it cannot be shown over it
   bool covered = false;        // another program's window is in front and overlaps the mini-map

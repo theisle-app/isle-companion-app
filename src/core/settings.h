@@ -1,5 +1,6 @@
-// %LOCALAPPDATA%\IsleCompanion\settings.json. Same field names as the retired WPF app, so an existing record of
-// which Engine.ini lines the app added is honoured.
+// %LOCALAPPDATA%\IsleCompanion\settings.json, with the record of which Engine.ini lines the app added. (The older
+// "AddedKeys" record of the retired WPF app and of the first versions is no longer read: every version since 0.3.17
+// writes "Added".)
 #pragma once
 #include <string>
 
@@ -18,8 +19,7 @@ struct Settings {
   bool overlay_enabled = false;
   int overlay_corner = 0;   // 0 top-left (owner default 2026-12-11), 1 top-right, 2 bottom-left, 3 bottom-right
   int overlay_size = 200;   // logical pixels; owner 2026-12-12: small by default
-  int overlay_opacity = 85;
-  bool overlay_opacity_chosen = false;  // set once the player picks a level // percent; owner 2026-12-11: "can the mini map be somewhat transparent"
+  int overlay_opacity = 85;   // percent; kept for pages that still send and read it (the page keeps its own since 2026-12-13)
   int overlay_key = 0;      // virtual-key code that shows/hides it; 0 = none
   int overlay_mods = 0;     // kModAlt/kModCtrl/kModShift held with it; 0 = with or without Ctrl/Shift
   bool overlay_hide_in_menus = true;  // owner 2026-12-12: "Hide mini-map in menus"
@@ -60,14 +60,16 @@ bool key_types_text(int vk, int mods);
 KeyBinding key_binding(const Settings& s, KeyAction a);
 void set_key_binding(Settings& s, KeyAction a, KeyBinding b);   // stores as given (see key_normal)
 KeyBinding key_normal(KeyAction a, KeyBinding b);               // mouse buttons and push-to-talk carry no modifiers
-// Why this key cannot be used for this action, or "" if it can (vk 0, no key, always can).
-std::string key_check(KeyAction a, int vk, int mods);
+// Why this key cannot be used for this action, or "" if it can (vk 0, no key, always can). `code`, if given, gets the
+// result code the page has words for ("key-esc", ...; empty when the key can be used).
+std::string key_check(KeyAction a, int vk, int mods, std::string* code = nullptr);
 // The other action that already answers to this key, or -1. Same key with the same modifiers clashes, and a key without
 // modifiers also clashes with any modified use of it (it answers while Ctrl/Shift are held, and the mouse and polled
 // keys see the key whatever is held).
 int key_conflict(const Settings& s, KeyAction a, KeyBinding b);
 struct SetKeyResult {
   std::string error;   // empty: stored
+  std::string code;    // the result code with the error ("key-in-use", "key-esc", ...)
   int conflict = -1;   // the KeyAction that already has the key, when that is the reason
 };
 // Checks the action name, the key and clashes, then stores the binding in `s` (nothing is changed on an error).

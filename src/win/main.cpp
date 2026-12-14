@@ -110,6 +110,7 @@ struct App {
 
   std::mutex mu;  // guards everything below plus settings/ini/coord
   Session session;
+  LineLog lines;              // this game session's lines passed on to the page (the page reads them itself)
   bool game_running = false;
   bool other_build = false;   // another version of The Isle (Legacy) is running; only Evrima is supported
   bool log_exists = false;
@@ -125,6 +126,7 @@ struct App {
   std::thread worker;
 };
 App g;
+std::string g_notify_tag;   // the tag of the notification on screen (show_notification), for its click (UI thread)
 
 // ---------------- mini-map overlay state (code further down) ----------------
 struct Overlay {
@@ -152,7 +154,7 @@ constexpr UINT_PTR kFollowTimer = 8;   // the last of a quick series of game win
 // The main window itself moves over the game and back, so everything (voice, the life in progress, open panels) simply
 // carries on. Opened by a key while the game is in front; takes the mouse until it is closed.
 constexpr UINT WM_GAMEVIEW = WM_APP + 17;   // wParam: one of these
-enum : WPARAM { kViewClose = 0, kViewOpen = 1, kViewFocusLost = 2, kViewSettings = 3, kViewSyncKey = 4 };
+enum : WPARAM { kViewClose = 0, kViewOpen = 1, kViewFocusLost = 2, kViewSettings = 3, kViewSyncKey = 4, kViewZoom = 5 };
 struct GameView {
   std::atomic<bool> open{false};
   std::atomic<int> problem{0};   // 1: another program uses the key
@@ -165,6 +167,10 @@ struct GameView {
   DWORD game_pid = 0;
   bool esc = false;              // kEscKeyId is registered
   bool show_max = false;         // hidden again after the view, but it was maximized before
+  // The page says it sizes itself over the game (pageZoom): the web view's zoom stays 1 and the page gets the view's size.
+  // Pages from before that leave it false, and the app zooms them as before (game_view_zoom). Per page load.
+  std::atomic<bool> page_zoom{false};
+  int css_w = 0, css_h = 0;      // the view's size in CSS pixels at zoom 1 (UI thread writes, host_json reads)
 };
 GameView g_view;
 constexpr int kGameKeyId = 40;   // and the next three: with Shift, Ctrl, both
@@ -233,6 +239,14 @@ std::string keys_json_locked() {
   return w.str();
 }
 
+// The text that goes along with an Engine.ini error code, for pages that do not know the code yet. Windows' own text
+// (from saving the file) stays in the app's log.
+std::string ini_error_text(const std::string& error) {
+  if (std::string(ini_error_code(error)) == "ini-not-saved")
+    return "The game's settings file (Engine.ini) could not be saved. Try again in a moment.";
+  return error;
+}
+
 std::string host_json_locked() {
   JsonWriter w;
   w.begin_object()
@@ -247,7 +261,8 @@ std::string host_json_locked() {
       .key("ini").begin_object()
       .kv("status", ini_status_name(g.coord->status()))
       .kv("waitingForGameToClose", g.coord->waiting_for_game_to_close())
-      .kv_opt("error", g.coord->last_error())
+      .kv_opt("error", ini_error_text(g.coord->last_error()))
+      .kv_opt("code", ini_error_code(g.coord->last_error()))
       .kv_opt("appliedAt", g.settings.ini.applied_at_local)
       .kv_opt("path", g.ini->find_ini_path())
       .end_object()
@@ -270,6 +285,7 @@ std::string host_json_locked() {
       .kv("problem", g_ov.problem.load())
       .kv("hideInMenus", g.settings.overlay_hide_in_menus)
       .kv("menuOpen", g.session.menu_open)
+      .kv("inPlay", g.session.in_play())
       .end_object()
       .key("gameView").begin_object()
       .kv("open", g_view.open.load())
@@ -277,7 +293,9 @@ std::string host_json_locked() {
       .kv("opacity", g.settings.game_opacity)
       .kv("scale", g.settings.game_scale)
       .kv("problem", g_view.problem.load())
-      .end_object()
+      .kv("zoomByPage", g_view.page_zoom.load());
+  if (g_view.open && g_view.css_w > 0) w.kv("width", g_view.css_w).kv("height", g_view.css_h);
+  w.end_object()
       .key("keys").raw(keys_json_locked())
       .end_object();
   return w.str();
@@ -296,6 +314,7 @@ std::string snapshot_json_locked() {
       .key("session").raw(g.session.session_json())
       .key("pos").raw(g.session.position_json(position_live_locked()))
       .key("trail").raw(g.session.trail_json())
+      .key("lines").raw(g.lines.json())
       .end_object();
   return w.str();
 }
@@ -327,22 +346,28 @@ void worker_loop() {
   double last_check = 0;
   std::string last_host, last_session;
   double last_hidden_pos = 0;
-  bool last_menu = false, last_connected = false;
+  bool last_menu = false, last_connected = false, last_in_play = false;
   long long told_session = 0;
   while (!g.quitting) {
-    std::vector<std::string> msgs;
+    std::vector<std::string> msgs, line_msgs;
     bool pos_changed = false, restarted_any = false, was_catching_up = false;
     for (int slice = 0; slice < 64 && !g.quitting; slice++) {
       bool restarted = false;
       auto lines = tailer.poll(restarted);
       {
         std::lock_guard<std::mutex> lk(g.mu);
-        if (restarted) restarted_any = true;
+        if (restarted) { restarted_any = true; g.lines.clear(); line_msgs.clear(); }
         for (const auto& l : lines) {
           LogEvent e = parse_line(l);
           if (e.kind == LogEvent::Kind::None) continue;
           g.session.apply(e);
           if (e.kind == LogEvent::Kind::Position) pos_changed = true;
+          // The few lines the page reads itself go along as they are (forward_line: never chat, never a Steam ID).
+          ForwardedLine f;
+          if (forward_line(l, e, f)) {
+            if (e.kind == LogEvent::Kind::LogOpen) { g.lines.clear(); line_msgs.clear(); }
+            line_msgs.push_back(LineLog::message(g.lines.add(f)));
+          }
         }
         g.log_exists = tailer.file_exists();
         g.catching_up = tailer.more_available();
@@ -356,9 +381,11 @@ void worker_loop() {
     bool ov_now = false;
     {
       std::lock_guard<std::mutex> lk(g.mu);
-      // A menu opened or closed, or a server was joined or left: the mini-map follows at once, not at the next check.
-      ov_now = g.session.menu_open != last_menu || g.session.connected != last_connected;
+      // A menu opened or closed, a server was joined or left, or play began or ended (choosing a dinosaur, a death): the
+      // mini-map follows at once, not at the next check.
+      ov_now = g.session.menu_open != last_menu || g.session.connected != last_connected || g.session.in_play() != last_in_play;
       last_menu = g.session.menu_open;
+      last_in_play = g.session.in_play();
       // A game session without positions: note once why, so "Restart the game" can be explained afterwards.
       if (g.game_running && !g.session.logging_on && g.session.state != GameState::Unknown && told_session != g.session.session_number) {
         told_session = g.session.session_number;
@@ -385,11 +412,13 @@ void worker_loop() {
       }
       std::string host = host_json_locked();
       if (restarted_any || was_catching_up || g.want_snapshot.exchange(false)) {
-        msgs.push_back(snapshot_json_locked());
+        msgs.push_back(snapshot_json_locked());   // holds this session's lines: line_msgs are in it
         last_host = host;
         last_session = g.session.session_json(false);
       } else {
         if (host != last_host) { msgs.push_back(host); last_host = host; }
+        // The lines first, so the page has read them when the app's own session fields arrive (it compares the two).
+        for (auto& m : line_msgs) msgs.push_back(std::move(m));
         // Compared without the running position count, so it goes out when something changed, not with every position.
         std::string sess = g.session.session_json(false);
         if (sess != last_session) { msgs.push_back(g.session.session_json()); last_session = sess; }
@@ -434,16 +463,18 @@ std::string current_source() {
 }
 bool from_our_site() { return starts_with(current_source(), kOrigin); }
 
-std::string error_json(const std::string& msg) {
+// {ok: false, code, error}: the page says the code in its own words; the text goes along for pages that do not know the
+// code yet (this release only: it can go once this version is the minimum).
+std::string error_json(const std::string& code, const std::string& text) {
   JsonWriter w;
-  w.begin_object().kv("ok", false).kv("error", msg).end_object();
+  w.begin_object().kv("ok", false).kv("code", code).kv("error", text).end_object();
   return w.str();
 }
 
-// {ok:false, error, conflict: the other action's name (only when that is the reason)}
+// {ok:false, code, error, conflict: the other action's name (only when that is the reason)}
 std::string key_error_json(const SetKeyResult& r) {
   JsonWriter w;
-  w.begin_object().kv("ok", false).kv("error", r.error);
+  w.begin_object().kv("ok", false).kv("code", r.code).kv("error", r.error);
   if (r.conflict >= 0) w.kv("conflict", key_action_name(static_cast<KeyAction>(r.conflict)));
   w.end_object();
   return w.str();
@@ -558,8 +589,9 @@ void ptt_loop() {
 std::atomic<bool> g_updating{false};
 constexpr UINT WM_UPDATE_ASK = WM_APP + 19;   // lParam: UpdateManifest* (the window takes it over)
 
-// HTTPS GET from our own site only. At most `cap` bytes: a larger answer fails. `status` gets the HTTP status (0: none).
-bool https_get(const std::wstring& path, std::vector<unsigned char>& out, std::string& error, size_t cap, DWORD* status_out = nullptr) {
+// HTTPS GET from our own site only. At most `cap` bytes: a larger answer fails, and `code` gets the update code for why
+// (update_text). `status` gets the HTTP status (0: none).
+bool https_get(const std::wstring& path, std::vector<unsigned char>& out, std::string& code, size_t cap, DWORD* status_out = nullptr) {
   out.clear();
   if (status_out) *status_out = 0;
   auto open = SYS_FN(L"winhttp.dll", WinHttpOpen);
@@ -573,12 +605,12 @@ bool https_get(const std::wstring& path, std::vector<unsigned char>& out, std::s
   auto close = SYS_FN(L"winhttp.dll", WinHttpCloseHandle);
   if (!open || !connect || !open_request || !send || !receive || !query_headers || !available || !read || !close) {
     diag("Update: winhttp.dll could not be loaded from System32");
-    error = "Windows' download component is missing. Download the new version from theisle.app instead.";
+    code = "update-no-download";
     return false;
   }
   HINTERNET ses = open(L"IsleCompanion-Helper", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                        WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!ses) { error = "No internet connection. Check it and try again."; return false; }
+  if (!ses) { code = "update-no-internet"; return false; }
   HINTERNET con = connect(ses, L"theisle.app", INTERNET_DEFAULT_HTTPS_PORT, 0);
   HINTERNET req = con ? open_request(con, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                      WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE | WINHTTP_FLAG_REFRESH)
@@ -594,7 +626,7 @@ bool https_get(const std::wstring& path, std::vector<unsigned char>& out, std::s
     while (available(req, &avail) && avail > 0) {
       if (out.size() + avail > cap) {
         diag("Update download: " + U(path.c_str()) + " is larger than expected");
-        error = "theisle.app sent something unexpected. Try again later.";
+        code = "update-unexpected";
         ok = false;
         break;
       }
@@ -606,10 +638,10 @@ bool https_get(const std::wstring& path, std::vector<unsigned char>& out, std::s
     }
   } else if (ok) {
     diag("Update download: the site answered " + std::to_string(status) + " for " + U(path.c_str()));
-    error = "theisle.app could not send the update just now. Try again in a moment.";
+    code = "update-site-busy";
     ok = false;
   } else {
-    error = "Could not reach theisle.app. Check your internet connection and try again.";
+    code = "update-unreachable";
   }
   if (req) close(req);
   if (con) close(con);
@@ -632,14 +664,41 @@ std::string sha256_hex(const std::vector<unsigned char>& data) {
   return std::string(hex, 64);
 }
 
-void update_status(const std::string& state, const std::string& detail) {
+// The app's own text for an update code, sent along as `detail` for pages that do not know the code yet. The page has
+// the same words for the code (and can change them without an app release).
+std::string update_text(const std::string& code, const std::string& v) {
+  if (code == "update-checking") return "Checking the latest version…";
+  if (code == "update-current") return "You already have the latest version.";
+  if (code == "update-ask") return "Version " + v + " is ready. Answer the question in the Isle Companion window.";
+  if (code == "update-available") return "Version " + v + " is available (you have " + kVersion + ").";
+  if (code == "update-downloading") return "Downloading version " + v + "…";
+  if (code == "update-restarting") return "Restarting with version " + v + "…";
+  if (code == "update-no-download") return "Windows' download component is missing. Download the new version from theisle.app instead.";
+  if (code == "update-no-internet") return "No internet connection. Check it and try again.";
+  if (code == "update-unreachable") return "Could not reach theisle.app. Check your internet connection and try again.";
+  if (code == "update-site-busy") return "theisle.app could not send the update just now. Try again in a moment.";
+  if (code == "update-unexpected") return "theisle.app sent something unexpected. Try again later.";
+  if (code == "update-unverified")
+    return "The update could not be verified, so it was not installed. You can download Isle Companion again from theisle.app.";
+  if (code == "update-bad-download") return "The download did not pass its safety check, so it was not used. Try again.";
+  if (code == "update-not-saved") return "The new version could not be saved in Isle Companion's folder. Download it from theisle.app instead.";
+  if (code == "update-not-replaced") return "The new version could not replace this one. Close Isle Companion and download it again from theisle.app.";
+  if (code == "update-blocked")
+    return "Windows did not let the new version start; your security software may be blocking it. This version keeps running.";
+  return "The update information could not be read. Try again in a moment.";   // update-info-unread
+}
+
+// {t: "update", state, code, detail, version?, have?}: `version` the new one, `have` the running one.
+void update_status(const std::string& state, const std::string& code, const std::string& version = "") {
   JsonWriter w;
-  w.begin_object().kv("t", "update").kv("state", state).kv("detail", detail).end_object();
+  w.begin_object().kv("t", "update").kv("state", state).kv("code", code).kv("detail", update_text(code, version));
+  if (!version.empty()) w.kv("version", version).kv("have", kVersion);
+  w.end_object();
   std::string js = "window.__isleHost&&window.__isleHost.receive([" + w.str() + "]);";
   g.wv->dispatch([js] { if (!g.quitting && g.wv) g.wv->eval(js); });
 }
-void update_failed(const std::string& detail) {
-  update_status("failed", detail);
+void update_failed(const std::string& code) {
+  update_status("failed", code.empty() ? "update-info-unread" : code);
   g_updating = false;
 }
 
@@ -655,9 +714,9 @@ void run_update() {
   std::thread([] {
     std::vector<unsigned char> meta, sig;
     std::string err, sig_err;
-    update_status("checking", "Checking the latest version…");
+    update_status("checking", "update-checking");
     if (!https_get(L"/download/version.json", meta, err, 64 << 10)) {
-      update_failed(err.empty() ? "The update information could not be read. Try again in a moment." : err);
+      update_failed(err.empty() ? "update-info-unread" : err);
       return;
     }
     DWORD sig_status = 0;
@@ -666,13 +725,13 @@ void run_update() {
     auto m = std::make_unique<UpdateManifest>();
     ManifestCheck c = check_update_manifest(std::string(meta.begin(), meta.end()), have_sig ? std::string(sig.begin(), sig.end()) : std::string(),
                                             kUpdatePublicKey, kVersion, *m);
-    if (c == ManifestCheck::NotNewer) { update_status("current", "You already have the latest version."); g_updating = false; return; }
+    if (c == ManifestCheck::NotNewer) { update_status("current", "update-current"); g_updating = false; return; }
     if (c != ManifestCheck::Ok) {
       diag(std::string("Update refused: version.json ") + manifest_check_name(c));
-      update_failed("The update could not be verified, so it was not installed. You can download Isle Companion again from theisle.app.");
+      update_failed("update-unverified");
       return;
     }
-    update_status("checking", "Version " + m->version + " is ready. Answer the question in the Isle Companion window.");
+    update_status("checking", "update-ask", m->version);
     if (!PostMessageW(g.hwnd, WM_UPDATE_ASK, 0, reinterpret_cast<LPARAM>(m.get()))) { g_updating = false; return; }
     m.release();   // the window owns it now
   }).detach();
@@ -714,11 +773,11 @@ void install_update(const UpdateManifest& m) {
   std::thread([latest = m.version, want = m.sha256] {
     std::vector<unsigned char> exe;
     std::string err;
-    update_status("downloading", "Downloading version " + latest + "…");
+    update_status("downloading", "update-downloading", latest);
     if (!https_get(L"/download/IsleCompanion.exe", exe, err, 64u << 20)) { update_failed(err); return; }
     if (sha256_hex(exe) != want) {
       diag("Update to " + latest + ": the download does not match the signed SHA-256");
-      update_failed("The download did not pass its safety check, so it was not used. Try again.");
+      update_failed("update-bad-download");
       return;
     }
     std::wstring me = exe_path(), fresh = me + L".new", old;   // old: where this exe was moved to, if it was
@@ -744,14 +803,12 @@ void install_update(const UpdateManifest& m) {
         DeleteFileW(fresh.c_str());
         diag("Update could not replace the exe: wrote=" + std::to_string(wrote) + " moved=" + std::to_string(moved) +
              " error=" + std::to_string(why ? why : GetLastError()));
-        update_failed(!wrote ? "The new version could not be saved in Isle Companion's folder. Download it from theisle.app instead."
-                             : "The new version could not replace this one. Close Isle Companion and download it again "
-                               "from theisle.app.");
+        update_failed(!wrote ? "update-not-saved" : "update-not-replaced");
         return;
       }
     }
     diag("Updated to " + latest + ", restarting");
-    update_status("restarting", "Restarting with version " + latest + "…");
+    update_status("restarting", "update-restarting", latest);
     std::wstring cmd = L"\"" + me + L"\" --updated " + std::to_wstring(GetCurrentProcessId());
     STARTUPINFOW si{sizeof si};
     PROCESS_INFORMATION pi{};
@@ -765,8 +822,7 @@ void install_update(const UpdateManifest& m) {
         if (!MoveFileExW(old.c_str(), me.c_str(), 0)) diag("The previous version could not be put back, error " + std::to_string(GetLastError()));
         DeleteFileW(fresh.c_str());
       }
-      update_failed("Windows did not let the new version start; your security software may be blocking it. "
-                    "This version keeps running.");
+      update_failed("update-blocked");
       return;
     }
     CloseHandle(pi.hThread);
@@ -783,7 +839,7 @@ void update_question(std::unique_ptr<UpdateManifest> m) {
     install_update(*m);
   } else {
     diag("Update to " + m->version + ": not now");
-    update_status("available", "Version " + m->version + " is available (you have " + kVersion + ").");
+    update_status("available", "update-available", m->version);
     g_updating = false;
   }
 }
@@ -829,12 +885,14 @@ void sync_capture() {
   }
 }
 
+bool show_notification(const std::string& title, const std::string& text, const std::string& tag);   // further down
+
 std::string handle_command(const std::string& args_json) {
-  if (!from_our_site()) return error_json("not allowed");
+  if (!from_our_site()) return error_json("not-allowed", "not allowed");
   JsonValue args;
   if (!json_parse(args_json, args) || args.type != JsonValue::Type::Array || args.arr.empty() ||
       args.arr[0].type != JsonValue::Type::String)
-    return error_json("bad request");
+    return error_json("bad-request", "bad request");
   const std::string op = args.arr[0].str;
   JsonValue none;
   const JsonValue& data = args.arr.size() > 1 ? args.arr[1] : none;
@@ -847,6 +905,9 @@ std::string handle_command(const std::string& args_json) {
     std::thread([ms] { Sleep(static_cast<DWORD>(ms) + 200); if (!g.quitting) PostMessageW(g.hwnd, WM_OVERLAY_UPDATE, 0, 0); }).detach();
     return "{\"ok\":true}";
   }
+  // The relay to the mini-map (overlayVoice, overlayGroup) stays in this release: the page also tells the mini-map
+  // directly (a BroadcastChannel between the two windows, which share one browser profile), and the relay goes only once
+  // that has been seen working in game.
   if (op == "overlayVoice") {   // who is talking (only voices you hear) and whether you are
     JsonWriter w;
     w.begin_object().kv("t", "voice").kv("on", data.get_bool("on", false)).kv("me", data.get_bool("me", false))
@@ -892,7 +953,7 @@ std::string handle_command(const std::string& args_json) {
       }
     }
     g_ptt_on = data.get_bool("on", false);
-    return refused ? error_json("The push-to-talk key was just changed. Try again in a moment.") : "{\"ok\":true}";
+    return refused ? error_json("key-too-soon", "The push-to-talk key was just changed. Try again in a moment.") : "{\"ok\":true}";
   }
   if (op == "setStreamer") {   // Streamer mode: {capture: bool}; the page keeps the other parts itself
     bool on;
@@ -925,10 +986,25 @@ std::string handle_command(const std::string& args_json) {
     // the game it would cover the whole monitor, enough for a fake prompt.
     if (open) {
       HWND game = g.game_running ? game_window() : nullptr;
-      if (!game || IsIconic(game)) return error_json("Start the game first: this opens over the game's window.");
+      if (!game || IsIconic(game)) return error_json("game-not-running", "Start the game first: this opens over the game's window.");
     }
     PostMessageW(g.hwnd, WM_GAMEVIEW, open ? kViewOpen : kViewClose, 0);
     return "{\"ok\":true}";
+  }
+  if (op == "pageZoom") {   // {on}: the page sizes itself over the game; the web view's zoom stays 1 there
+    bool on = data.get_bool("on", false);
+    if (g_view.page_zoom.exchange(on) != on) PostMessageW(g.hwnd, WM_GAMEVIEW, kViewZoom, 0);   // an open view follows
+    std::lock_guard<std::mutex> lk(g.mu);
+    JsonWriter w;
+    w.begin_object().kv("ok", true).key("host").raw(host_json_locked()).end_object();
+    return w.str();
+  }
+  if (op == "notify") {   // {title, text, tag}: a Windows notification from the tray icon (moderators' help desk)
+    const JsonValue* t = data.get("title");
+    const JsonValue* x = data.get("text");
+    if (!t || t->type != JsonValue::Type::String || (x && x->type != JsonValue::Type::String)) return error_json("bad-request", "bad request");
+    bool shown = show_notification(t->str, x ? x->str : std::string(), data.get_string("tag"));
+    return std::string("{\"ok\":true,\"shown\":") + (shown ? "true" : "false") + "}";
   }
   if (op == "hide") { PostMessageW(g.hwnd, WM_CLOSE, 0, 0); return "{\"ok\":true}"; }
   if (op == "exit") { PostMessageW(g.hwnd, WM_EXITAPP, 0, 0); return "{\"ok\":true}"; }
@@ -972,32 +1048,25 @@ std::string handle_command(const std::string& args_json) {
     g.settings.overlay_enabled = data.get_bool("enabled", g.settings.overlay_enabled);
     g.settings.overlay_corner = data.get_int("corner", g.settings.overlay_corner, 0, 3);
     g.settings.overlay_size = data.get_int("size", g.settings.overlay_size, 160, 480);
-    SetKeyResult kr;
-    if (data.get("key")) kr = set_key(g.settings, "overlay", json_int(data, "key", 0), json_int(data, "mods", 0));
-    int op = data.get_int("opacity", g.settings.overlay_opacity, 30, 100);
-    if (op != g.settings.overlay_opacity) g.settings.overlay_opacity_chosen = true;
-    g.settings.overlay_opacity = op;
+    // Kept and reported (host.overlay.opacity) for pages that still send it; the mini-map takes the page's own value.
+    g.settings.overlay_opacity = data.get_int("opacity", g.settings.overlay_opacity, 30, 100);
     g_ov.toggled_off = false;
-    g_ov.corner = -1;   // send the layout (with the see-through level) again
+    g_ov.corner = -1;   // send the layout again
     save_settings_locked();
     refresh_keys_locked();
     PostMessageW(g.hwnd, WM_OVERLAY_UPDATE, 0, 0);
-    if (!kr.error.empty()) return key_error_json(kr);   // the other fields are kept
   } else if (op == "setOverlayMenus") {
     g.settings.overlay_hide_in_menus = data.get_bool("on", true);
     save_settings_locked();
     PostMessageW(g.hwnd, WM_OVERLAY_UPDATE, 0, 0);
-  } else if (op == "setGameView") {
-    SetKeyResult kr;   // older pages send the key alone; newer ones use setKey
-    if (data.get("key")) kr = set_key(g.settings, "gameView", json_int(data, "key", 0), json_int(data, "mods", 0));
+  } else if (op == "setGameView") {   // keys go through setKey (the page sends setGameView's key only to apps without it)
     g.settings.game_opacity = data.get_int("opacity", g.settings.game_opacity, 50, 100);
     g.settings.game_scale = data.get_int("scale", g.settings.game_scale, 50, 200);
     save_settings_locked();
     refresh_keys_locked();
     PostMessageW(g.hwnd, WM_GAMEVIEW, kViewSettings, 0);
-    if (!kr.error.empty()) return key_error_json(kr);
   } else if (op == "setKey") {   // {action, vk, mods}: vk 0 clears
-    if (!data.get("vk")) return error_json("bad request");
+    if (!data.get("vk")) return error_json("bad-request", "bad request");
     SetKeyResult kr = set_key(g.settings, data.get_string("action"), json_int(data, "vk", 0), json_int(data, "mods", 0));
     if (!kr.error.empty()) return key_error_json(kr);
     KeyAction a = KeyAction::GameView;
@@ -1031,14 +1100,17 @@ std::string handle_command(const std::string& args_json) {
     return w.str();
   } else if (op == "restoreBackup") {
     g.game_running = process_running(kGameExe);
-    if (g.game_running) return error_json("Close the game first; it rewrites its settings file when it closes.");
+    if (g.game_running) return error_json("game-running", "Close the game first; it rewrites its settings file when it closes.");
     std::string err;
-    if (!g.ini->restore(data.get_string("name"), g.settings.ini, err)) return error_json(err);
+    if (!g.ini->restore(data.get_string("name"), g.settings.ini, err)) {
+      diag("Engine.ini not restored: " + err);
+      return error_json(ini_error_code(err), ini_error_text(err));
+    }
     g.settings.policy.logging_enabled = false;  // the restored file is the user's choice
     save_settings_locked();
     diag("Engine.ini restored from " + data.get_string("name"));
   } else {
-    return error_json("unknown command");
+    return error_json("unknown-command", "unknown command");
   }
   JsonWriter w;
   w.begin_object().kv("ok", true).key("host").raw(host_json_locked()).end_object();
@@ -1173,6 +1245,7 @@ struct ContentLoading : Handler<ICoreWebView2ContentLoadingEventHandler, IID_ICo
   HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2ContentLoadingEventArgs*) override {
     g.page_ready = false;
     g.background_updates = false;  // the new page asks again if it needs them
+    if (g_view.page_zoom.exchange(false)) PostMessageW(g.hwnd, WM_GAMEVIEW, kViewZoom, 0);   // and says again how it sizes itself
     return S_OK;
   }
 };
@@ -1308,9 +1381,9 @@ std::string source_of(ICoreWebView2* c) {
 std::string overlay_layout_json() {
   JsonWriter w;
   // The size the map really has (it follows the game's height and shrinks to fit a small game window); the setting until
-  // it has been placed.
+  // it has been placed. The see-through level is the page's own (no longer sent here).
   w.begin_object().kv("t", "layout").kv("corner", g.settings.overlay_corner).kv("size", g_ov.size > 0 ? g_ov.size : g.settings.overlay_size)
-      .kv("side", kOverlaySide).kv("tag", kOverlayTag).key("mapAlpha").value(g.settings.overlay_opacity / 100.0, 2).end_object();
+      .kv("side", kOverlaySide).kv("tag", kOverlayTag).end_object();
   return w.str();
 }
 
@@ -1397,20 +1470,20 @@ bool create_overlay() {
     }
   }
   g_ov.wv->bind("isleHello", [](const std::string&) -> std::string {
-    if (!starts_with(source_of(g_ov.core), kOrigin)) return error_json("not allowed");
+    if (!starts_with(source_of(g_ov.core), kOrigin)) return error_json("not-allowed", "not allowed");
     g_ov.ready = true;
     std::lock_guard<std::mutex> lk(g.mu);
     return snapshot_json_locked();
   });
   g_ov.wv->bind("isleOverlayLayout", [](const std::string&) -> std::string {
-    if (!starts_with(source_of(g_ov.core), kOrigin)) return error_json("not allowed");
+    if (!starts_with(source_of(g_ov.core), kOrigin)) return error_json("not-allowed", "not allowed");
     return overlay_layout_json();
   });
   // The page reports the rectangles it shows ([x, y, w, h, radius] in CSS pixels); the window is cut to them.
   g_ov.wv->bind("isleShape", [](const std::string& req) -> std::string {
-    if (!starts_with(source_of(g_ov.core), kOrigin)) return error_json("not allowed");
+    if (!starts_with(source_of(g_ov.core), kOrigin)) return error_json("not-allowed", "not allowed");
     JsonValue args;
-    if (!json_parse(req, args) || args.arr.empty() || args.arr[0].type != JsonValue::Type::Array) return error_json("bad");
+    if (!json_parse(req, args) || args.arr.empty() || args.arr[0].type != JsonValue::Type::Array) return error_json("bad-request", "bad");
     shape_overlay(args.arr[0]);
     return "{\"ok\":true}";
   });
@@ -1606,11 +1679,12 @@ void update_overlay() {
   HWND front = GetForegroundWindow();
   bool game_front = game_window_front(front);
   // Shown only while the player is on a game server (owner 2026-12-11: not in the main menu or after leaving).
-  bool on_server, hide_in_menus;
+  bool on_server, hide_in_menus, in_play;
   {
     std::lock_guard<std::mutex> lk(g.mu);
     on_server = g.session.connected && !g.other_build && !g.session.legacy();
     hide_in_menus = g.settings.overlay_hide_in_menus;
+    in_play = g.session.in_play();   // not while loading or choosing a dinosaur (also after a death)
   }
   g_menu_last = menu_now(game_front);
   bool in_menu = hide_in_menus && g_menu_last;
@@ -1624,6 +1698,7 @@ void update_overlay() {
   in.enabled = g.settings.overlay_enabled;
   in.game_running = g.game_running;
   in.on_server = on_server;
+  in.in_play = in_play;
   in.in_menu = in_menu;
   in.view_open = g_view.open;
   in.toggled_off = g_ov.toggled_off;
@@ -1650,7 +1725,8 @@ void update_overlay() {
   if (!g_ov.hwnd) return;
   if (!want) {
     if (g_ov.shown) {
-      diag(in.covered ? "Mini-map hidden: another window is in front of it" : in.game_minimized ? "Mini-map hidden: the game is minimized" : "Mini-map hidden");
+      diag(in.covered ? "Mini-map hidden: another window is in front of it" : in.game_minimized ? "Mini-map hidden: the game is minimized"
+           : !in.in_play && in.on_server ? "Mini-map hidden: not in play (loading or choosing a dinosaur)" : "Mini-map hidden");
       ShowWindow(g_ov.hwnd, SW_HIDE);
       auto ctl = g_ov.wv->browser_controller();
       if (ctl.ok()) static_cast<ICoreWebView2Controller*>(ctl.value())->put_IsVisible(FALSE);
@@ -1691,12 +1767,62 @@ void tray_add() {
   Shell_NotifyIconW(NIM_ADD, &g.nid);
 }
 void tray_hint() {
+  g_notify_tag.clear();   // this balloon is the app's own: a click on it tells the page nothing
   g.nid.uFlags = NIF_INFO;
   wcscpy_s(g.nid.szInfoTitle, L"Isle Companion is still running");
   wcscpy_s(g.nid.szInfo, L"It keeps following your position. Right-click this icon to exit.");
   g.nid.dwInfoFlags = NIIF_INFO;
   Shell_NotifyIconW(NIM_MODIFY, &g.nid);
   g.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+}
+
+// ---- Windows notifications for the page (moderators: a new help desk message or report) ----
+// A balloon from the tray icon, only while the window cannot be seen: hidden in the tray, minimised, or behind another
+// window (the game). Nothing while it is in front (the page shows its own mark and plays its own sound, so the balloon
+// is silent). Only our site's page can ask (handle_command); the text is the page's, cut to 60 and 140 characters; at most
+// one every 10 s for each tag. The app cannot tell whether the account is a moderator's: the page that asks is only served
+// to moderators by our server, and the worst another page of our site could do is show a line of its own text.
+// At most `max` UTF-16 units (the tray's own limits are 63 and 255), never half a character; a cut text ends in "…".
+std::wstring clip_text(const std::string& s, size_t max) {
+  std::wstring w = W(s), r;
+  for (wchar_t c : w) r += c < 0x20 ? L' ' : c;   // no line breaks or other control characters
+  if (r.size() <= max) return r;
+  size_t n = max - 1;                                   // room for the "…"
+  if (n > 0 && r[n - 1] >= 0xD800 && r[n - 1] <= 0xDBFF) n--;   // not between the two halves of a character
+  return r.substr(0, n) + L'\u2026';
+}
+bool show_notification(const std::string& title, const std::string& text, const std::string& tag_in) {
+  std::string tag;
+  for (char c : tag_in.substr(0, 32))
+    if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') tag += c;
+  if (tag.empty()) tag = "default";
+  std::wstring t = clip_text(title, 60), x = clip_text(text, 140);
+  if (t.empty() && x.empty()) return false;
+  if (g.quitting || !g.hwnd) return false;
+  bool in_front = IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd) && GetForegroundWindow() == g.hwnd;
+  if (in_front) return false;
+  static std::vector<std::pair<std::string, ULONGLONG>> last;   // UI thread only (bound functions run there)
+  ULONGLONG now = GetTickCount64();
+  auto seen = std::find_if(last.begin(), last.end(), [&](const auto& e) { return e.first == tag; });
+  if (seen != last.end() && now - seen->second < 10000) return false;
+  if (seen != last.end()) seen->second = now;
+  else {
+    if (last.size() >= 16) last.erase(last.begin());
+    last.emplace_back(tag, now);
+  }
+  NOTIFYICONDATAW n = g.nid;
+  n.uFlags = NIF_INFO;
+  wcsncpy_s(n.szInfoTitle, t.c_str(), _TRUNCATE);
+  wcsncpy_s(n.szInfo, x.empty() ? L" " : x.c_str(), _TRUNCATE);
+  n.dwInfoFlags = NIIF_USER | NIIF_NOSOUND;   // the app's own icon; the page plays its own sound
+  n.hBalloonIcon = g.nid.hIcon;
+  if (!Shell_NotifyIconW(NIM_MODIFY, &n)) { diag("Notification not shown: the tray refused it"); return false; }
+  g_notify_tag = tag;
+  if (IsIconic(g.hwnd)) {   // and the taskbar button flashes until the window is opened
+    FLASHWINFO f{sizeof f, g.hwnd, FLASHW_TRAY | FLASHW_TIMERNOFG, 3, 0};
+    FlashWindowEx(&f);
+  }
+  return true;
 }
 
 ICoreWebView2Controller* controller() {
@@ -1839,8 +1965,16 @@ void place_view() {
   GetWindowRect(g.hwnd, &now);
   if (!EqualRect(&now, &r))
     SetWindowPos(g.hwnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+  // A page that sizes itself (pageZoom) gets zoom 1 and the view's size in CSS pixels; an older page is zoomed here.
+  int dpi = static_cast<int>(GetDpiForWindow(g.hwnd));
+  if (dpi < 48) dpi = 96;
+  {
+    std::lock_guard<std::mutex> lk(g.mu);
+    g_view.css_w = MulDiv(r.right - r.left, 96, dpi);
+    g_view.css_h = MulDiv(r.bottom - r.top, 96, dpi);
+  }
   if (auto* c = controller())
-    c->put_ZoomFactor(game_view_zoom(r.right - r.left, r.bottom - r.top, static_cast<int>(GetDpiForWindow(g.hwnd)), scale));
+    c->put_ZoomFactor(g_view.page_zoom ? 1.0 : game_view_zoom(r.right - r.left, r.bottom - r.top, dpi, scale));
 }
 
 void open_view() {
@@ -2055,6 +2189,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       else if (wp == kViewFocusLost) view_focus_lost();
       else if (wp == kViewSyncKey) sync_keys();
       else if (wp == kViewSettings) { g_view.problem = 0; sync_keys(); if (g_view.open) place_view(); }
+      else if (wp == kViewZoom) { if (g_view.open) place_view(); }
       return 0;
     case WM_CLOSE: {  // the X button quits, unless the player chose "keep running in the tray"
       if (g_view.open) { close_view(true); return 0; }   // over the game, closing only puts it away
@@ -2080,7 +2215,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       return 0;
     case WM_TRAY:
-      if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == NIN_SELECT) {
+      if (LOWORD(lp) == NIN_BALLOONUSERCLICK) {   // a click on a notification: the window, and the page is told which
+        if (!g_notify_tag.empty()) {   // (a click on the app's own "still running" hint does nothing, as before)
+          show_window();
+          JsonWriter w;
+          w.begin_object().kv("t", "notifyClicked").kv("tag", g_notify_tag).end_object();
+          post_to_page({w.str()});
+          g_notify_tag.clear();
+        }
+      } else if (LOWORD(lp) == NIN_BALLOONTIMEOUT || LOWORD(lp) == NIN_BALLOONHIDE) {
+        g_notify_tag.clear();
+      } else if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == NIN_SELECT) {
         show_window();
       } else if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) {
         HMENU m = CreatePopupMenu();
@@ -2248,40 +2393,16 @@ static void remove_old_copies() {
   FindClose(h);
 }
 
-// Earlier versions kept the window's browser profile in %APPDATA%\<exe file name>. Remove those folders (only ones
-// named IsleCompanion*.exe that hold a browser profile).
-static void remove_old_profiles() {
-  wchar_t roaming[MAX_PATH];
-  if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, roaming))) return;
-  std::wstring base = roaming;
-  WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW((base + L"\\IsleCompanion*.exe").c_str(), &fd);
-  if (h == INVALID_HANDLE_VALUE) return;
-  do {
-    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-    std::wstring dir = base + L"\\" + fd.cFileName;
-    if (GetFileAttributesW((dir + L"\\EBWebView").c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-    std::wstring from = dir + L'\0';   // double-terminated for SHFileOperation
-    SHFILEOPSTRUCTW op{};
-    op.wFunc = FO_DELETE;
-    op.pFrom = from.c_str();
-    op.fFlags = FOF_NO_UI;
-    if (SHFileOperationW(&op) == 0) diag("Removed the old browser profile " + U(fd.cFileName));
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-}
-
 // "--updated <pid>" / "--recovered <pid>" may end only an earlier copy of this app: the same exe, or the copy an update
 // moved aside (".old", ".old-1", ...). Anyone can start the exe with any number, so any other process is left alone
 // (security audit 2026-12-12, finding 8).
+// The same check guards ending a copy that does not answer (a window of our class can be made by any program).
 static bool is_our_copy(HANDLE h) {
   wchar_t path[MAX_PATH * 2];
   DWORD n = MAX_PATH * 2;
   if (!QueryFullProcessImageNameW(h, 0, path, &n)) return false;
-  std::wstring p(path, n), me = exe_path(), old = me + L".old";
-  if (_wcsicmp(p.c_str(), me.c_str()) == 0) return true;
-  return p.size() >= old.size() && _wcsnicmp(p.c_str(), old.c_str(), old.size()) == 0 &&
-         (p.size() == old.size() || p[old.size()] == L'-');
+  std::wstring p(path, n), me = exe_path();
+  return is_app_copy(U(p.c_str()), U(me.c_str()));
 }
 
 // After an update or recovery restart: the previous copy's browser may still hold the shared browser folder for a
@@ -2336,23 +2457,29 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show) {
     bool stepping_aside = false;
     if (other && other_version > 0 && other_version < kVersionNumber) {
       // An older copy (from before this hand-over existed) is running: ask it to close the way an update does, which
-      // keeps the log setting; copies older than 0.3.0 only know the ordinary exit.
+      // keeps the log setting.
       diag("An older copy is running; asking it to close");
-      PostMessageW(other, other_version >= 300 ? WM_APP + 13 : WM_EXITAPP, 0, 0);
+      PostMessageW(other, WM_APP + 13, 0, 0);
       stepping_aside = true;
     } else if (other) {
       DWORD_PTR answer = 0;
       if (SendMessageTimeoutW(other, WM_NEWER_STARTED, kVersionNumber, 0, SMTO_ABORTIFHUNG, 3000, &answer)) {
         stepping_aside = answer == 1;
       } else {
-        // The running copy does not answer at all: it is frozen. End it and take over.
+        // The running copy does not answer at all: it is frozen. End it and take over, but only if it really is a copy of
+        // this app (this exe, or one an update moved aside): any program can make a window of our class.
         DWORD pid = 0;
         GetWindowThreadProcessId(other, &pid);
-        if (HANDLE h = pid ? OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid) : nullptr) {
-          TerminateProcess(h, 0);
-          WaitForSingleObject(h, 3000);
+        if (HANDLE h = pid ? OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid) : nullptr) {
+          // Checked while the handle is held, so the number cannot be handed to another process meanwhile.
+          if (is_our_copy(h)) {
+            TerminateProcess(h, 0);
+            WaitForSingleObject(h, 3000);
+            stepping_aside = true;
+          } else {
+            diag("A window of this app's kind does not answer, but it is not this app's own copy; leaving it alone");
+          }
           CloseHandle(h);
-          stepping_aside = true;
         }
       }
     }
@@ -2381,12 +2508,10 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show) {
   diag(std::string("Start ") + kVersion + (g.store->first_run() ? " (first run)" : ""));
 
   // Everything the app keeps on the PC lives in %LOCALAPPDATA%\IsleCompanion (owner: bare minimum on the PC). The
-  // window's browser profile goes in its "web" folder with a small cache; the folders earlier versions made in
-  // %APPDATA% (named after the exe file) are removed.
+  // window's browser profile goes in its "web" folder with a small cache.
   SetEnvironmentVariableW(L"ISLE_WEBVIEW_DATA", W(join_path(g.data_dir, "web")).c_str());
   wait_for_browser_folder(g.data_dir);
   SetEnvironmentVariableW(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", L"--disk-cache-size=4194304");
-  remove_old_profiles();
 
   g.hwnd = create_main_window();
   try {
@@ -2404,7 +2529,7 @@ int WINAPI wWinMain(HINSTANCE hinst, HINSTANCE, PWSTR, int show) {
   sync_capture();   // Streamer mode: hidden from capture before anything shows, if chosen
 
   g.wv->bind("isleHello", [](const std::string&) -> std::string {
-    if (!from_our_site()) return error_json("not allowed");
+    if (!from_our_site()) return error_json("not-allowed", "not allowed");
     g.page_ready = true;
     std::lock_guard<std::mutex> lk(g.mu);
     return snapshot_json_locked();

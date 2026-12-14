@@ -48,7 +48,7 @@ OverlayBox overlay_box(int corner, int setting, int dpi, const Rect& area, int v
 bool overlay_should_show(const OverlayInputs& in) {
   if (in.quitting) return false;
   if (in.preview) return true;
-  return in.enabled && in.game_running && in.on_server && !in.in_menu && !in.view_open && !in.toggled_off &&
+  return in.enabled && in.game_running && in.on_server && in.in_play && !in.in_menu && !in.view_open && !in.toggled_off &&
          !in.game_minimized && !in.exclusive && !in.covered;
 }
 

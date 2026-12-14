@@ -320,4 +320,54 @@ LogEvent parse_line(std::string_view l) {
   return e;
 }
 
+const char* forward_kind(LogEvent::Kind k) {
+  using K = LogEvent::Kind;
+  switch (k) {
+    case K::LogOpen: return "open";
+    case K::Pawn: return "body";
+    case K::Map: return "map";
+    case K::Presence: return "presence";
+    case K::Server: return "server";
+    case K::Version: return "version";
+    case K::Engine: return "engine";
+    case K::LoggingOn: return "logging";
+    default: return nullptr;   // positions, the mouse capture, everything else
+  }
+}
+
+// A Steam ID: 17 digits starting 7656119 (SteamID64 of a person), not part of a longer number.
+static size_t steam_id_at(std::string_view s, size_t from) {
+  for (size_t i = s.find("7656119", from); i != std::string_view::npos; i = s.find("7656119", i + 1)) {
+    if (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9') continue;
+    size_t k = i;
+    while (k < s.size() && s[k] >= '0' && s[k] <= '9') k++;
+    if (k - i == 17) return i;
+  }
+  return std::string_view::npos;
+}
+
+bool forward_line(std::string_view line, const LogEvent& e, ForwardedLine& out) {
+  out = ForwardedLine();
+  const char* kind = forward_kind(e.kind);
+  if (!kind) return false;
+  size_t at = after_stamp(line);
+  std::string_view t = at == std::string_view::npos ? line : line.substr(at);
+  while (!t.empty() && (t.back() == '\r' || t.back() == '\n' || t.back() == ' ')) t.remove_suffix(1);
+  if (e.kind == LogEvent::Kind::Server && begins(t, "LogNet: Browse: ")) {
+    size_t q = t.find('?');   // "LogNet: Browse: 1.2.3.4/Game/TheIsle/Maps/TitleMap?<Steam ID>"
+    if (q != std::string_view::npos) t = t.substr(0, q);
+  }
+  std::string text(t);
+  for (size_t i = steam_id_at(text, 0); i != std::string::npos; i = steam_id_at(text, i)) text.erase(i, 17);
+  if (text.size() > ForwardedLine::kMaxText) {
+    size_t n = ForwardedLine::kMaxText;
+    while (n > 0 && (static_cast<unsigned char>(text[n]) & 0xC0) == 0x80) n--;   // not inside a UTF-8 character
+    text.resize(n);
+  }
+  out.kind = kind;
+  out.text = std::move(text);
+  out.at = parse_log_time(line);
+  return true;
+}
+
 }  // namespace isle

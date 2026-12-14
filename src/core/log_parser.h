@@ -38,4 +38,21 @@ std::string species_from_pawn(std::string_view pawn);
 std::string map_from_level(std::string_view level);
 double parse_log_time(std::string_view line);  // 0 if no prefix
 
+// ---- Lines passed on to the page as they are (the page reads species, map, server and game state itself) ----
+// Only lines parse_line() accepted (the game's time and their own category at the very start), of these kinds: the game's
+// start, the body (species), map, presence, server (queue and browse), game version, engine version and "logging
+// raised". Positions and the mouse capture stay in the app. Chat cannot pass: it is never at the start of a line.
+struct ForwardedLine {
+  const char* kind = nullptr;   // "open", "body", "map", "presence", "server", "version", "engine", "logging"
+  std::string text;             // the line from its log category on, without the game's time; at most kMaxText bytes
+  double at = 0;                // the line's own time (UTC seconds), 0 for the start-up lines without one
+  long long n = 0;              // its number in the order the app read it (LineLog), so the page can skip a repeat
+  static constexpr size_t kMaxText = 300;
+};
+// The page's name for a kind of line, or nullptr for the kinds that are not passed on.
+const char* forward_kind(LogEvent::Kind k);
+// What the page gets of `line` (already parsed into `e`): false when it is not passed on. A Steam ID never goes along:
+// a "LogNet: Browse:" line ends before its '?' (the Steam ID follows it), and any Steam ID left in a line is cut out.
+bool forward_line(std::string_view line, const LogEvent& e, ForwardedLine& out);
+
 }  // namespace isle

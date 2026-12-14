@@ -158,9 +158,12 @@ static void session_tests() {
   });
 }
 
-// Folder with capture-<date>-<time>/TheIsle.log game logs; without ISLE_CAPTURES those tests skip.
-static const char* SHARE = std::getenv("ISLE_CAPTURES") ? std::getenv("ISLE_CAPTURES") : "/nonexistent";
-static std::string cap(const std::string& c) { return std::string(SHARE) + "/" + c + "/TheIsle.log"; }
+// Real game logs (captures) from the folder in $ISLE_CAPTURES (<folder>/<capture>/TheIsle.log); the tests that need them
+// are skipped without it.
+static std::string cap(const std::string& c) {
+  const char* dir = std::getenv("ISLE_CAPTURES");
+  return dir && *dir ? std::string(dir) + "/" + c + "/TheIsle.log" : std::string();
+}
 static long count_lines(const std::string& p, const std::string& needle) {
   std::ifstream f(p, std::ios::binary);
   std::string l;
@@ -172,7 +175,7 @@ static long count_lines(const std::string& p, const std::string& needle) {
 static void real_log_tests() {
   for (auto c : {"capture-20261211-102730", "capture-20261211-092801"}) {
     std::string path = cap(c);
-    if (!file_exists(path)) { std::cerr << "  skip (no capture) " << c << "\n"; g_skip++; continue; }
+    if (path.empty() || !file_exists(path)) { std::cerr << "  skip (no capture) " << c << "\n"; g_skip++; continue; }
     run(c, [&] {
       LogTailer t(path, 1 << 20);  // 1 MB slices, so the slicing path is used
       Session s;
@@ -666,16 +669,24 @@ static void settings_tests() {
     CHECK(c.policy.logging_enabled);
     CHECK(file_exists(d + "/settings.json.damaged"));
   });
-  run("reads the retired WPF app's settings.json", [] {
+  run("the retired WPF app's record (AddedKeys) is no longer read; the rest of that file still is", [] {
     auto d = tmpdir();
-    write(d + "/settings.json", "\xEF\xBB\xBF{\n  \"LoggingMode\": \"WhileInstalled\",\n  \"LoggingEnabled\": true,\n  \"Ini\": {\"AddedKeys\": [\"LogNetPlayerMovement\", \"LogPlayerController\"], \"CreatedSection\": true, \"CreatedFile\": false, \"IniPath\": \"C:\\\\x\\\\Engine.ini\", \"AppliedAtLocal\": \"2026-12-11T10:00:00-05:00\"},\n  \"Maps\": {}\n}");
+    write(d + "/settings.json", "\xEF\xBB\xBF{\n  \"LoggingMode\": \"OnlyWhileAppRuns\",\n  \"LoggingEnabled\": true,\n  \"Ini\": {\"AddedKeys\": [\"LogNetPlayerMovement\", \"LogPlayerController\"], \"CreatedSection\": true, \"CreatedFile\": false, \"IniPath\": \"C:\\\\x\\\\Engine.ini\", \"AppliedAtLocal\": \"2026-12-11T10:00:00-05:00\"},\n  \"Maps\": {}\n}");
     SettingsStore st(d);
     Settings s = st.load();
     CHECK(!st.first_run());
-    CHECK_EQ(s.ini.added.size(), size_t(2));
-    CHECK_EQ(s.ini.added[0].value, std::string("VeryVerbose"));
-    CHECK_EQ(s.ini.created_sections.size(), size_t(1));
+    CHECK(s.policy.only_while_app_runs);
+    CHECK(s.ini.added.empty());
+    CHECK(s.ini.created_sections.empty());
     CHECK_EQ(s.ini.ini_path, std::string("C:\\x\\Engine.ini"));
+    // The mini-map's old default (70) is no longer moved to 85 on load: every version since then saved 85 already.
+    write(d + "/settings.json", "{\"OverlayOpacity\": 70}");
+    CHECK_EQ(SettingsStore(d).load().overlay_opacity, 70);
+    CHECK(read(d + "/settings.json").find("OverlayOpacityChosen") == std::string::npos);
+    SettingsStore st2(d);
+    Settings t = st2.load();
+    CHECK(st2.save(t));
+    CHECK(read(d + "/settings.json").find("OverlayOpacityChosen") == std::string::npos);
   });
   run("controls: new keys start unset, old files keep their keys", [] {
     auto d = tmpdir();
@@ -1148,6 +1159,374 @@ static void parser_strict_tests() {
   });
 }
 
+
+// ---------------- Slim the Windows app, steps 2 and 3 (version 0.3.22) ----------------
+static void code_tests() {
+  run("result codes: every key refusal has its code, with the text for older pages", [] {
+    struct Case { KeyAction a; int vk, mods; const char* code; };
+    const Case cases[] = {
+        {KeyAction::Mute, 300, 0, "key-out-of-range"}, {KeyAction::Mute, 'M', 8, "key-bad-modifier"},
+        {KeyAction::Mute, 1, 0, "key-mouse-main"},     {KeyAction::Mute, 4, 0, "key-mouse-middle"},
+        {KeyAction::Mute, 0x1B, 0, "key-esc"},         {KeyAction::Map, 5, 0, "key-needs-key"},
+        {KeyAction::Mute, 0x5B, 0, "key-windows"},     {KeyAction::Mute, 0x10, 0, "key-modifier-alone"},
+        {KeyAction::Mute, 0x7B, 0, "key-f12"},         {KeyAction::Mute, 0x73, kModAlt, "key-alt-f4"}};
+    for (const auto& c : cases) {
+      std::string code = "x";
+      std::string text = key_check(c.a, c.vk, c.mods, &code);
+      CHECK_EQ(code, std::string(c.code));
+      CHECK(!text.empty());
+    }
+    std::string code = "x";
+    CHECK(key_check(KeyAction::Mute, 'M', kModCtrl, &code).empty());
+    CHECK(code.empty());
+    Settings s;
+    auto r = set_key(s, "nonsense", 'M', 0);
+    CHECK_EQ(r.code, std::string("key-unknown-action"));
+    CHECK(set_key(s, "mute", 'M', 0).error.empty());
+    r = set_key(s, "mark", 'M', 0);
+    CHECK_EQ(r.code, std::string("key-in-use"));
+    CHECK_EQ(r.error, std::string("Already used by Mute microphone."));
+    CHECK_EQ(r.conflict, static_cast<int>(KeyAction::Mute));
+    r = set_key(s, "mark", 0x1B, 0);
+    CHECK_EQ(r.code, std::string("key-esc"));
+  });
+  run("result codes: Engine.ini problems, from the real error paths", [] {
+    auto d = tmpdir();
+    EngineIni none(d + "/nothing", d + "/backups");
+    IniOwnership own;
+    std::string err;
+    CHECK(!none.sync(CORE(), own, err));
+    CHECK_EQ(std::string(ini_error_code(err)), std::string("ini-no-folder"));
+    CHECK(!none.restore("Engine-original.ini", own, err));
+    CHECK_EQ(std::string(ini_error_code(err)), std::string("ini-no-folder"));
+    auto p = mk_config(d, "[A]\r\nx=1\r\n");
+    EngineIni ini(d + "/Config", d + "/backups");
+    CHECK(!ini.restore("../../etc/passwd", own, err));
+    CHECK_EQ(std::string(ini_error_code(err)), std::string("backup-unknown"));
+    chmod(p.c_str(), 0444);
+    if (access(p.c_str(), W_OK) != 0) {   // (root can write a read-only file: then this part says nothing)
+      CHECK(!ini.sync(CORE(), own, err));
+      CHECK_EQ(std::string(ini_error_code(err)), std::string("ini-read-only-apply"));
+    }
+    chmod(p.c_str(), 0644);
+    write(p, "[A]\r\n" + std::string(kMaxIniBytes, ';'));
+    CHECK(!ini.sync(CORE(), own, err));
+    CHECK_EQ(std::string(ini_error_code(err)), std::string("ini-too-large"));
+    CHECK_EQ(std::string(ini_error_code("")), std::string(""));
+    CHECK_EQ(std::string(ini_error_code("Access is denied.")), std::string("ini-not-saved"));   // Windows' own text
+    CHECK_EQ(std::string(ini_error_code("Engine.ini is read-only.")), std::string("ini-read-only"));
+    CHECK_EQ(std::string(ini_error_code("That backup was not found.")), std::string("backup-missing"));
+    CHECK_EQ(std::string(ini_error_code("The backup folder could not be written.")), std::string("backup-not-saved"));
+    CHECK_EQ(std::string(ini_error_code("Engine.ini could not be read for the backup.")), std::string("backup-unreadable"));
+    CHECK_EQ(std::string(ini_error_code("Engine.ini could not be deleted.")), std::string("ini-not-deleted"));
+    CHECK_EQ(std::string(ini_error_code("Engine.ini could not be read.")), std::string("ini-unreadable"));
+  });
+}
+
+// Lines in the forms the game writes (copied from real captures; the server address is a documentation address and the
+// Steam ID a made-up one).
+static const char* const kRealLines[] = {
+    "Log file open, 12/11/26 10:24:59",
+    "LogInit: Engine Version: 5.6.0-0+UE5",
+    "LogHAL: Log category LogNetPlayerMovement verbosity has been raised to VeryVerbose.",
+    "[2026.12.11-15.25.05:832][  0]LogNetVersion: Set ProjectVersion to 0.22.164. Version Checksum will be recalculated on next use.",
+    "[2026.12.11-15.25.06:302][  0]LogTheIsleSteam: Rich presence: Viewing Apollo Terminal (steam_display=#TI_MainMenu)",
+    "[2026.12.11-15.26.20:755][188]LogTheIsleNetwork: Display: Queue: queue join response (PendingServerId=bed4fb25b4844554a8b07a3aef191746 HTTP=200 WasSuccessful=true Parsed=true ServerId=bed4fb25b4844554a8b07a3aef191746 Ip=203.0.113.7 Port=10000 Delay=15.0s)",
+    "[2026.12.11-15.26.22:132][456]LogNet: Browse: 203.0.113.7/Game/TheIsle/Maps/TitleMap?76561190000000977",
+    "[2026.12.11-15.26.22:140][456]LogNetVersion: TheIsle 0.22.164, NetCL: 0, EngineNetworkVersion: 42, GameNetworkVersion: 0 (Checksum: 4246915175)",
+    "[2026.12.11-15.26.51:048][168]LogNet: Welcomed by server (Level: /Game/TheIsle/Maps/Game/Gateway/Gateway, Game: /Game/TheIsle/Core/GameModes/BP_SurvivalGameMode.BP_SurvivalGameMode_C)",
+    "[2026.12.11-15.26.51:048][168]LogTheIsleSteam: Rich presence: Accessing Tartarus (steam_display=#TI_Loading)",
+    "[2026.12.11-15.26.53:475][168]LogTheIsleSteam: Rich presence: Accessing the TOMB (steam_display=#TI_Selecting)",
+    "[2026.12.11-15.26.55:357][178]LogPlayerController: Verbose: ClientRestart_Implementation BP_Pteranodon_C_2147455371",
+    "[2026.12.11-15.26.55:402][179]LogPlayerController: Verbose: ClientRetryClientRestart_Implementation BP_Pteranodon_C_2147455371, AcknowledgedPawn: BP_Pteranodon_C_2147455371",
+    "[2026.12.11-15.26.56:207][227]LogTheIsleSteam: Rich presence: Surviving The Isle (steam_display=#TI_Surviving)",
+};
+static const char* const kRealKinds[] = {"open", "engine", "logging", "version", "presence", "server", "server", "version",
+                                         "map", "presence", "presence", "body", "body", "presence"};
+
+static std::string forwarded(const std::string& line) {
+  ForwardedLine f;
+  return forward_line(line, parse_line(line), f) ? f.text : std::string("-");
+}
+
+static void forward_tests() {
+  run("forwarded lines: the whitelisted kinds, from their category on, with the line's own time", [] {
+    for (size_t i = 0; i < sizeof kRealLines / sizeof *kRealLines; i++) {
+      std::string l = kRealLines[i];
+      ForwardedLine f;
+      CHECK(forward_line(l, parse_line(l), f));
+      CHECK_EQ(std::string(f.kind), std::string(kRealKinds[i]));
+      CHECK(f.text.find("[2026.") == std::string::npos);
+      CHECK(l.size() >= f.text.size() && l.find(f.text.substr(0, 20)) != std::string::npos);
+      CHECK((f.at > 0) == (l[0] == '['));
+    }
+    ForwardedLine f;
+    std::string welcomed = kRealLines[8];
+    CHECK(forward_line(welcomed, parse_line(welcomed), f));
+    CHECK_EQ(f.text, welcomed.substr(30));
+    CHECK_NEAR(f.at, parse_log_time(welcomed), 1e-6);
+    CHECK_EQ(forwarded(kRealLines[0]), std::string("Log file open, 12/11/26 10:24:59"));
+    CHECK_EQ(forwarded(std::string(kRealLines[12]) + "\r"), std::string(kRealLines[12]).substr(30));
+  });
+  run("forwarded lines: positions, the mouse and everything else stay in the app", [] {
+    CHECK_EQ(forwarded(MOVE), std::string("-"));
+    CHECK_EQ(forwarded("[2026.12.11-15.30.01:000][ 12]LogViewport: Display: Viewport MouseCaptureMode Changed, CapturePermanently -> NoCapture"), std::string("-"));
+    CHECK_EQ(forwarded("[2026.12.11-13.08.21:431][390]LogBlueprintUserMessages: Warning: SetTimer passed a bad function (HideChat) or object (ChatWidget)"), std::string("-"));
+    CHECK_EQ(forwarded("LogHAL: Log category LogTheIsleChatData verbosity has been raised to Verbose."), std::string("-"));
+    CHECK_EQ(forwarded("[2026.12.11-13.06.58:867][  0]LogNet: Browse: /Game/TheIsle/Maps/TitleMap?Name=Player"), std::string("-"));
+    CHECK_EQ(forwarded(""), std::string("-"));
+  });
+  run("forwarded lines: never a Steam ID", [] {
+    CHECK_EQ(forwarded(kRealLines[6]), std::string("LogNet: Browse: 203.0.113.7/Game/TheIsle/Maps/TitleMap"));
+    CHECK_EQ(forwarded("[2026.12.11-15.26.22:132][456]LogNet: Browse: 203.0.113.7:7777/Game/TheIsle/Maps/TitleMap?SteamId=76561190000000977?Name=x"),
+             std::string("LogNet: Browse: 203.0.113.7:7777/Game/TheIsle/Maps/TitleMap"));
+    // Anywhere else, a Steam ID is cut out of the line (no line seen so far has one).
+    std::string p = forwarded("[2026.12.11-15.26.56:207][227]LogTheIsleSteam: Rich presence: 76561190000000977 Surviving (steam_display=#TI_Surviving)");
+    CHECK_EQ(p, std::string("LogTheIsleSteam: Rich presence:  Surviving (steam_display=#TI_Surviving)"));
+    std::string pawn = forwarded("[2026.12.11-15.26.55:357][178]LogPlayerController: Verbose: ClientRestart_Implementation BP_Rex_C_76561190000000977");
+    CHECK_EQ(pawn, std::string("LogPlayerController: Verbose: ClientRestart_Implementation BP_Rex_C_"));
+    // Other long numbers are not Steam IDs and stay: a server ID, a body's number, a checksum.
+    CHECK(forwarded(kRealLines[5]).find("bed4fb25b4844554a8b07a3aef191746") != std::string::npos);
+    CHECK(forwarded("[2026.12.11-15.26.55:357][178]LogPlayerController: Verbose: ClientRestart_Implementation BP_Rex_C_176561190000000977").find("176561190000000977") != std::string::npos);
+  });
+  run("forwarded lines: chat cannot pass, whatever it says (spoofs built from real lines)", [] {
+    const std::string T = "[2026.12.11-15.26.20:755][188]";
+    for (const char* inner : kRealLines) {
+      std::string in = inner, body = in[0] == '[' ? in.substr(30) : in;
+      for (const std::string& spoof : {
+               T + "LogTheIsleChatData: Verbose: [Global] Bo: " + body,
+               T + "LogTheIsleChatData: Verbose: [Global] Bo: " + in,
+               T + "LogTheIsleChat: Display: Player1: " + body,
+               T + "LogChat: " + body,
+               T + "LogBlueprintUserMessages: [ChatWidget] " + in,
+               "Bo: " + in,
+               " " + in,
+               T + " " + body,
+               "[2026.12.11-15.26.20:755]" + body,
+               "[2026.12.11-15.26.20:755] [188]" + body}) {
+        ForwardedLine f;
+        CHECK(!forward_line(spoof, parse_line(spoof), f));
+        CHECK(f.kind == nullptr && f.text.empty());
+      }
+    }
+  });
+  run("forwarded lines: long lines are cut, never inside a character", [] {
+    std::string l = "[2026.12.11-15.26.56:207][227]LogTheIsleSteam: Rich presence: ";
+    for (int i = 0; i < 200; i++) l += "\xC3\xA9";   // é
+    l += " (steam_display=#TI_Surviving)";
+    ForwardedLine f;
+    CHECK(forward_line(l, parse_line(l), f));
+    CHECK(f.text.size() <= ForwardedLine::kMaxText);
+    CHECK((static_cast<unsigned char>(f.text.back()) & 0xC0) != 0xC0);   // ends after a whole character
+    JsonValue v;
+    CHECK(json_parse(LineLog::message(f), v));
+    CHECK(v.get_string("text").find("\xEF\xBF\xBD") == std::string::npos);   // nothing broken into U+FFFD
+  });
+  run("line log: numbered, a new log starts afresh, full keeps the once-a-session lines", [] {
+    LineLog log;
+    ForwardedLine a;
+    std::string first = kRealLines[0];
+    CHECK(forward_line(first, parse_line(first), a));
+    CHECK_EQ(log.add(a).n, 1LL);
+    std::string eng = kRealLines[1];
+    CHECK(forward_line(eng, parse_line(eng), a));
+    log.add(a);
+    std::string pres = kRealLines[13];
+    ForwardedLine p;
+    CHECK(forward_line(pres, parse_line(pres), p));
+    for (int i = 0; i < 500; i++) log.add(p);
+    CHECK_EQ(log.size(), LineLog::kMaxLines);
+    CHECK_EQ(std::string(log.lines().front().kind), std::string("open"));
+    CHECK_EQ(std::string(log.lines()[1].kind), std::string("engine"));
+    CHECK_EQ(log.lines().back().n, 502LL);
+    JsonValue v;
+    CHECK(json_parse(log.json(), v));
+    CHECK(v.type == JsonValue::Type::Array && v.arr.size() == LineLog::kMaxLines);
+    CHECK_EQ(v.arr[0].get_string("kind"), std::string("open"));
+    CHECK(v.arr[0].get("at") && v.arr[0].get("at")->type == JsonValue::Type::Null);
+    CHECK_NEAR(v.arr.back().get_number("at", 0), parse_log_time(pres), 1e-3);
+    log.clear();
+    CHECK_EQ(log.size(), size_t(0));
+    CHECK_EQ(log.add(p).n, 503LL);   // numbers go on: the page never takes a new line for one it has seen
+    JsonValue m;
+    CHECK(json_parse(LineLog::message(p), m));
+    CHECK_EQ(m.get_string("t"), std::string("line"));
+    CHECK_EQ(m.get_string("kind"), std::string("presence"));
+  });
+  run("a running window of this app's kind is ended only if it is this app's own copy", [] {
+    const std::string me = "C:\\Users\\Bo\\Downloads\\IsleCompanion.exe";
+    CHECK(is_app_copy(me, me));
+    CHECK(is_app_copy("c:\\users\\bo\\downloads\\islecompanion.EXE", me));
+    CHECK(is_app_copy(me + ".old", me));
+    CHECK(is_app_copy(me + ".old-3", me));
+    CHECK(!is_app_copy(me + ".older", me));
+    CHECK(!is_app_copy(me + ".old3", me));
+    CHECK(!is_app_copy("C:\\Users\\Bo\\Desktop\\IsleCompanion.exe", me));
+    CHECK(!is_app_copy("C:\\Windows\\explorer.exe", me));
+    CHECK(!is_app_copy("C:\\Users\\Bo\\Downloads\\IsleCompanion.exe.new", me));
+    CHECK(!is_app_copy("", me));
+    CHECK(!is_app_copy(me, ""));
+  });
+}
+
+static const char* const kCaptures[] = {"capture-20261211-080726", "capture-20261211-083121",
+                                        "capture-20261211-090442", "capture-20261211-091959", "capture-20261211-092801",
+                                        "capture-20261211-102730"};
+
+static bool has_steam_id(const std::string& t) {
+  for (size_t i = t.find("7656119"); i != std::string::npos; i = t.find("7656119", i + 1)) {
+    size_t k = i;
+    while (k < t.size() && t[k] >= '0' && t[k] <= '9') k++;
+    if (k - i >= 17) return true;
+  }
+  return false;
+}
+
+static void real_forward_tests() {
+  for (auto c : kCaptures) {
+    std::string path = cap(c);
+    if (path.empty() || !file_exists(path)) { std::cerr << "  skip (no capture) " << c << "\n"; g_skip++; continue; }
+    run((std::string("forwarded lines of ") + c + ": few, no Steam ID, no chat, and enough to know the session").c_str(), [&] {
+      LogTailer t(path, 1 << 20);
+      Session all, page;
+      LineLog log;
+      long forwarded_n = 0, raw_steam = 0;
+      bool restarted;
+      do {
+        for (auto& l : t.poll(restarted)) {
+          auto e = parse_line(l);
+          all.apply(e);
+          if (has_steam_id(l)) raw_steam++;
+          ForwardedLine f;
+          if (!forward_line(l, e, f)) continue;
+          forwarded_n++;
+          CHECK(!has_steam_id(f.text));
+          CHECK(f.text.find("Chat") == std::string::npos);
+          CHECK(f.text.size() <= ForwardedLine::kMaxText);
+          log.add(f);
+          // What the page reads: the forwarded text alone (start-up lines as they are; the others behind a time).
+          std::string again = f.at > 0 ? "[2026.01.01-00.00.00:000][  0]" + f.text : f.text;
+          auto pe = parse_line(again);
+          CHECK(pe.kind == e.kind);
+          page.apply(pe);
+        }
+      } while (t.more_available());
+      CHECK(forwarded_n > 0 && forwarded_n < 200);
+      CHECK_EQ(page.species, all.species);
+      CHECK_EQ(page.pawn, all.pawn);
+      CHECK_EQ(page.map, all.map);
+      CHECK_EQ(page.server_key(), all.server_key());
+      CHECK_EQ(page.server_id, all.server_id);
+      CHECK_EQ(page.server_address, all.server_address);
+      CHECK(page.state == all.state);
+      CHECK_EQ(page.state_text, all.state_text);
+      CHECK_EQ(page.game_version, all.game_version);
+      CHECK_EQ(page.engine, all.engine);
+      CHECK_EQ(page.connected, all.connected);
+      if (std::string(c) == "capture-20261211-102730") {
+        CHECK(raw_steam > 0);   // the raw log has one (the Browse line); nothing forwarded does
+        CHECK_EQ(page.species, std::string("Pteranodon"));
+        CHECK_EQ(page.server_key(), std::string("addr:66.51.97.77"));
+      }
+      JsonValue v;
+      CHECK(json_parse(log.json(), v));
+      CHECK(v.arr.size() == static_cast<size_t>(forwarded_n) || v.arr.size() == LineLog::kMaxLines);
+    });
+  }
+}
+
+
+// ---------------- the mini-map only while in play (owner's in-game test of 0.3.22: it showed over the dinosaur choice) ----
+static bool minimap_shows(const Session& s, bool pointer_menu, bool preview = false) {
+  OverlayInputs in;
+  in.enabled = in.game_running = true;
+  in.on_server = s.connected;
+  in.in_play = s.in_play();
+  in.in_menu = pointer_menu;
+  in.preview = preview;
+  return overlay_should_show(in);
+}
+static void in_play_tests() {
+  run("mini-map: join, choose, play, die, choose again, respawn, leave: shown only in play, whatever the pointer says", [] {
+    const std::string T = "[2026.12.11-19.33.41:553][ 21]";
+    Session s;
+    auto at = [&](const std::string& body) { s.apply(parse_line(T + body)); };
+    s.apply(parse_line("Log file open, 12/11/26 14:31:12"));
+    at("LogTheIsleSteam: Rich presence: Accessing the TOMB (steam_display=#TI_Selecting)");   // the game's start-up
+    CHECK(!minimap_shows(s, false));
+    at("LogTheIsleSteam: Rich presence: Viewing Apollo Terminal (steam_display=#TI_MainMenu)");
+    CHECK(!minimap_shows(s, false));
+    at("LogNet: Welcomed by server (Level: /Game/TheIsle/Maps/Game/Gateway/Gateway, Game: x)");
+    CHECK(s.connected);
+    CHECK(!minimap_shows(s, false));                     // joined, still in the menu's state
+    at("LogTheIsleSteam: Rich presence: Accessing Tartarus (steam_display=#TI_Loading)");
+    CHECK(!minimap_shows(s, false));
+    at("LogTheIsleSteam: Rich presence: Accessing the TOMB (steam_display=#TI_Selecting)");
+    at("LogViewport: Display: Viewport MouseCaptureMode Changed, NoCapture -> CapturePermanently");   // as in the real logs
+    CHECK(!s.menu_open);
+    CHECK(!minimap_shows(s, false));                     // the bug: the mouse is "captured" on the selection screen
+    CHECK(minimap_shows(s, false, true));                // the Settings preview still shows anywhere
+    at("LogPlayerController: Verbose: ClientRestart_Implementation BP_Pteranodon_C_2147455145");
+    CHECK(!minimap_shows(s, false));                     // the body is there, play has not begun
+    at("LogTheIsleSteam: Rich presence: Surviving The Isle (steam_display=#TI_Surviving)");
+    CHECK(minimap_shows(s, false));
+    CHECK(!minimap_shows(s, true));                      // a menu in play: the pointer still hides it
+    // A death: the game goes straight to the selection screen (no line of its own marks the death).
+    at("LogViewport: Display: Viewport MouseCaptureMode Changed, CapturePermanently -> NoCapture");
+    at("LogTheIsleSteam: Rich presence: Accessing the TOMB (steam_display=#TI_Selecting)");
+    CHECK(!minimap_shows(s, false));
+    at("LogViewport: Display: Viewport MouseCaptureMode Changed, CaptureDuringMouseDown -> CapturePermanently");
+    CHECK(!minimap_shows(s, false));
+    at("LogTheIsleSteam: Rich presence: Surviving The Isle (steam_display=#TI_Surviving)");
+    at("LogPlayerController: Verbose: ClientRestart_Implementation BP_Pteranodon_C_2147451899");
+    CHECK(minimap_shows(s, false));                      // respawned
+    at("LogTheIsleSteam: Rich presence: Accessing Tartarus (steam_display=#TI_Loading)");
+    CHECK(!minimap_shows(s, false));
+    at("LogTheIsleSteam: Rich presence: Viewing Apollo Terminal (steam_display=#TI_MainMenu)");
+    CHECK(!s.connected);
+    CHECK(!minimap_shows(s, false));
+    OverlayInputs old;                                   // a caller that does not know the state keeps the rule it had
+    old.enabled = old.game_running = old.on_server = true;
+    CHECK(overlay_should_show(old));
+  });
+}
+
+// A real log with a death (the first ~3100 lines of a long session): what the mini-map did before and does now, as the
+// log alone tells it (pointer unknown: the log's menu sense, "Hide in menus" on).
+static void real_in_play_tests() {
+  const char* dir = std::getenv("ISLE_CAPTURES");
+  std::string path = dir && *dir ? std::string(dir) + "/death-log/TheIsle-backup-2026.12.11-23.20.46.log" : std::string();
+  if (path.empty() || !file_exists(path)) { std::cerr << "  skip (no capture) death-log\n"; g_skip++; return; }
+  run("real log with a death: the mini-map no longer shows on the selection screen, and shows again in play", [&] {
+    std::ifstream f(path, std::ios::binary);
+    std::string l, now_seq, old_seq;
+    Session s;
+    long old_over_selection = 0, lines = 0;
+    auto mark = [](std::string& seq, bool on) { char c = on ? 'S' : 'h'; if (seq.empty() || seq.back() != c) seq += c; };
+    while (lines < 3100 && std::getline(f, l)) {
+      lines++;
+      if (!l.empty() && l.back() == '\r') l.pop_back();
+      auto e = parse_line(l);
+      if (e.kind == LogEvent::Kind::None) continue;
+      s.apply(e);
+      if (!s.connected) continue;
+      bool now = minimap_shows(s, s.menu_open);
+      OverlayInputs before;
+      before.enabled = before.game_running = true;
+      before.on_server = s.connected;
+      before.in_menu = s.menu_open;
+      bool then = overlay_should_show(before);
+      if (s.state == GameState::Selecting && then) old_over_selection++;
+      CHECK(!now || s.state == GameState::Playing);
+      mark(now_seq, now);
+      mark(old_seq, then);
+    }
+    CHECK(old_over_selection > 0);           // the bug, as the log shows it: shown over the dinosaur choice
+    CHECK_EQ(now_seq, std::string("hShS"));   // joined and choosing: hidden; play; the death's selection: hidden; play again
+    CHECK_EQ(s.pawn, std::string("BP_Pteranodon_C_2147451899"));
+  });
+}
+
 static void range_tests() {
   run("numbers become ints only after a range check", [] {
     CHECK_EQ(clamp_to_int(1e300, -1, 100, 7), 100);
@@ -1229,6 +1608,11 @@ int main() {
   update_tests();
   parser_strict_tests();
   range_tests();
+  code_tests();
+  forward_tests();
+  real_forward_tests();
+  in_play_tests();
+  real_in_play_tests();
   std::cout << "helper core tests: " << g_pass << " passed, " << g_fail << " failed, " << g_skip << " skipped\n";
   return g_fail ? 1 : 0;
 }

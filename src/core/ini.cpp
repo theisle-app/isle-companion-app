@@ -276,6 +276,30 @@ static const char* kReadOnlyRemove =
     "Engine.ini is read-only, so the app's lines cannot be changed. Clear the read-only attribute, or edit the lines "
     "yourself.";
 
+static const char* kNoFolder = "The game's config folder was not found. Start the game once first.";
+static const char* kNoFolderRestore = "The game's config folder was not found.";
+static const char* kTooLarge = "Engine.ini is larger than 1 MB, which a settings file never is, so the app leaves it alone.";
+static const char* kUnreadable = "Engine.ini could not be read.";
+static const char* kNotDeleted = "Engine.ini could not be deleted.";
+static const char* kReadOnly = "Engine.ini is read-only.";
+static const char* kBackupUnreadable = "Engine.ini could not be read for the backup.";
+static const char* kBackupNotSaved = "The backup folder could not be written.";
+static const char* kBackupUnknown = "Not a backup name.";
+static const char* kBackupMissing = "That backup was not found.";
+
+const char* ini_error_code(const std::string& error) {
+  if (error.empty()) return "";
+  const std::pair<const char*, const char*> known[] = {
+      {kNoFolder, "ini-no-folder"}, {kNoFolderRestore, "ini-no-folder"}, {kTooLarge, "ini-too-large"},
+      {kUnreadable, "ini-unreadable"}, {kNotDeleted, "ini-not-deleted"}, {kReadOnly, "ini-read-only"},
+      {kReadOnlyApply, "ini-read-only-apply"}, {kReadOnlyRemove, "ini-read-only-remove"},
+      {kBackupUnreadable, "backup-unreadable"}, {kBackupNotSaved, "backup-not-saved"},
+      {kBackupUnknown, "backup-unknown"}, {kBackupMissing, "backup-missing"}};
+  for (const auto& [text, code] : known)
+    if (error == text) return code;
+  return "ini-not-saved";   // the only other source of a text: Windows' own, when the file could not be written
+}
+
 static bool same_entry(const IniEntry& a, const IniEntry& b) {
   return iequals(a.section, b.section) && iequals(a.key, b.key) && iequals(a.value, b.value);
 }
@@ -300,7 +324,7 @@ void clear_ownership(IniOwnership& own) {
 
 bool EngineIni::read_current(std::string& path, bool& exists, std::string& text, IniEncoding& enc, std::string& error) const {
   path = find_ini_path();
-  if (path.empty()) { error = "The game's config folder was not found. Start the game once first."; return false; }
+  if (path.empty()) { error = kNoFolder; return false; }
   exists = file_exists(path);
   enc = IniEncoding::Utf8;
   text.clear();
@@ -308,8 +332,7 @@ bool EngineIni::read_current(std::string& path, bool& exists, std::string& text,
   std::vector<unsigned char> bytes;
   bool too_big = false;
   if (!read_all_capped(path, bytes, kMaxIniBytes, &too_big)) {
-    error = too_big ? "Engine.ini is larger than 1 MB, which a settings file never is, so the app leaves it alone."
-                    : "Engine.ini could not be read.";
+    error = too_big ? kTooLarge : kUnreadable;
     return false;
   }
   text = ini_decode(bytes, enc);
@@ -383,7 +406,7 @@ bool EngineIni::sync(const std::vector<IniEntry>& desired, IniOwnership& own, st
     if (exists && !backup(path, error)) return false;  // no change without a backup
     bool created_file = own.created_file || !exists;
     if (created_file && trim(text).empty()) {
-      if (exists && !delete_file(path)) { error = "Engine.ini could not be deleted."; return false; }
+      if (exists && !delete_file(path)) { error = kNotDeleted; return false; }
     } else if (!write_atomic(path, ini_encode(text, enc), error)) {
       return false;
     }
@@ -450,9 +473,9 @@ bool EngineIni::backup(const std::string& path, std::string& error) {
   error.clear();
   make_dirs(backup_dir_);
   std::vector<unsigned char> bytes;
-  if (!read_all_capped(path, bytes, kMaxIniBytes)) { error = "Engine.ini could not be read for the backup."; return false; }
+  if (!read_all_capped(path, bytes, kMaxIniBytes)) { error = kBackupUnreadable; return false; }
   if (!file_exists(original_backup_path()) && !write_file(original_backup_path(), bytes)) {
-    error = "The backup folder could not be written.";
+    error = kBackupNotSaved;
     return false;
   }
   for (const auto& b : list_backups(false)) {
@@ -465,7 +488,7 @@ bool EngineIni::backup(const std::string& path, std::string& error) {
     }
   }
   std::string dest = new_backup_path();
-  if (!write_file(dest, bytes)) { error = "The backup folder could not be written."; return false; }
+  if (!write_file(dest, bytes)) { error = kBackupNotSaved; return false; }
   auto all = list_backups(false);
   for (size_t i = kMaxBackups; i < all.size(); i++) {
     clear_read_only(all[i].path);
@@ -476,16 +499,16 @@ bool EngineIni::backup(const std::string& path, std::string& error) {
 
 bool EngineIni::restore(const std::string& backup_name, IniOwnership& own, std::string& error) {
   std::string path = find_ini_path();
-  if (path.empty()) { error = "The game's config folder was not found."; return false; }
+  if (path.empty()) { error = kNoFolderRestore; return false; }
   // Only a name the backup list itself offers (no paths, devices or streams).
   std::string src;
   for (const auto& b : list_backups(true))
     if (b.name == backup_name) src = b.path;
-  if (src.empty()) { error = "Not a backup name."; return false; }
+  if (src.empty()) { error = kBackupUnknown; return false; }
   std::vector<unsigned char> bytes;
-  if (!file_exists(src) || !read_all_capped(src, bytes, kMaxIniBytes)) { error = "That backup was not found."; return false; }
+  if (!file_exists(src) || !read_all_capped(src, bytes, kMaxIniBytes)) { error = kBackupMissing; return false; }
   if (file_exists(path)) {
-    if (is_read_only(path)) { error = "Engine.ini is read-only."; return false; }
+    if (is_read_only(path)) { error = kReadOnly; return false; }
     if (!backup(path, error)) return false;
   }
   if (!write_atomic(path, bytes, error)) return false;

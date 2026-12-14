@@ -50,6 +50,10 @@ struct IniOwnership {
 };
 void clear_ownership(IniOwnership& own);
 
+// The result code for an error text from EngineIni or IniCoordinator ("ini-read-only", "backup-missing", ...; "" for none).
+// Any text not written here is Windows' own, from saving the file: "ini-not-saved" (that text goes to the app's log only).
+const char* ini_error_code(const std::string& error);
+
 enum class IniStatus { NoConfigFolder, NotApplied, Applied, Conflict };
 const char* ini_status_name(IniStatus s);
 

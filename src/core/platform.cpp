@@ -332,6 +332,18 @@ double now_unix() {
   return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count() / 1000.0;
 }
 
+bool is_app_copy(const std::string& running, const std::string& me) {
+  auto lower = [](const std::string& x) {
+    std::string r;
+    for (char c : x) r += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+    return r;
+  };
+  std::string p = lower(running), m = lower(me), old = m + ".old";
+  if (m.empty() || p.empty()) return false;
+  if (p == m) return true;
+  return p.size() >= old.size() && p.compare(0, old.size(), old) == 0 && (p.size() == old.size() || p[old.size()] == '-');
+}
+
 bool is_other_isle(const std::string& exe_name, const std::string& evrima) {
   std::string n, e;
   for (char c : exe_name) n += static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
